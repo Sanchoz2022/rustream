@@ -2591,6 +2591,10 @@ textarea.input {
   white-space: nowrap;
 }
 
+.pb-artist.pb-error {
+  color: var(--error);
+}
+
 .pb-meta:hover .pb-title {
   color: var(--primary);
 }

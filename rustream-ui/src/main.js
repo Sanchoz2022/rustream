@@ -1767,6 +1767,8 @@ function updateTrackUi() {
 
   title.textContent = track.title || '';
   artist.textContent = [track.artist, track.album].filter(Boolean).join(' · ');
+  artist.title = '';
+  artist.classList.remove('pb-error');
   if (track.coverArt || track.albumId) {
     cover.src = api.coverUrl(track.coverArt || track.albumId, 160);
     cover.onload = () => $('.pb-cover').classList.add('loaded');
@@ -3943,7 +3945,20 @@ player.addEventListener('volume', updateVolumeUi);
 player.addEventListener('eq', () => {
   if (state.npTab === 'eq' && state.npOpen) renderEqPanel($('#np-panel'));
 });
-player.addEventListener('error', (event) => toast(event.detail, 'error'));
+// На телефоне ошибка потока живёт в строке плеера, а не всплывающим тостом:
+// тост перекрывал полки. На широком экране остаётся тост.
+player.addEventListener('error', (event) => {
+  if (window.matchMedia('(max-width: 700px)').matches) {
+    const artist = $('#pb-artist');
+    if (artist) {
+      artist.textContent = 'Поток недоступен';
+      artist.title = event.detail;
+      artist.classList.add('pb-error');
+    }
+    return;
+  }
+  toast(event.detail, 'error');
+});
 
 // Broken cover images hide themselves; the wrapper keeps the icon.
 document.addEventListener(
