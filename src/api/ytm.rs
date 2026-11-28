@@ -161,3 +161,34 @@ pub async fn api_history(
         Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
+
+/// Сводит лайки профиля и подключённого аккаунта YouTube Music: liked songs
+/// становятся локальными звёздами, а локальные звёзды треков YouTube, которых
+/// нет в аккаунте, уходят в него.
+pub async fn api_sync_likes(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    let (db, config, ytm_state) = {
+        let state = state.read().await;
+        (state.db.clone(), state.config.clone(), state.ytm.clone())
+    };
+    if !config.ytm_enabled {
+        return fail_code(
+            StatusCode::NOT_FOUND,
+            "ytm_disabled",
+            "YouTube Music отключён на этом сервере",
+        );
+    }
+    match ytm::sync_likes(&ytm_state, &db, &user.user_id).await {
+        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(None) => not_connected(),
+        Err(error) => {
+            tracing::warn!("YouTube Music like sync failed: {error}");
+            fail(
+                StatusCode::BAD_GATEWAY,
+                "YouTube Music не ответил. Проверьте подключение в профиле.",
+            )
+        }
+    }
+}

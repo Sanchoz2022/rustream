@@ -166,7 +166,25 @@ pub async fn api_set_rating(
     .await;
 
     match result {
-        Ok(()) => Json(json!({ "status": "ok", "rating": rating })).into_response(),
+        Ok(()) => {
+            // Лайк трека YouTube уходит и в подключённый аккаунт, чтобы оценки
+            // не расходились. Ошибка сети не должна ломать саму оценку.
+            if let Some(video_id) = track_id.strip_prefix(crate::ytm::ID_PREFIX) {
+                let video_id = video_id.to_string();
+                let ytm_state = { state.read().await.ytm.clone() };
+                let db = db.clone();
+                let user_id = user.user_id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        crate::ytm::push_like(&ytm_state, &db, &user_id, &video_id, rating == 1)
+                            .await
+                    {
+                        tracing::warn!("YouTube Music: оценка {video_id} не ушла: {error:#}");
+                    }
+                });
+            }
+            Json(json!({ "status": "ok", "rating": rating })).into_response()
+        }
         Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }

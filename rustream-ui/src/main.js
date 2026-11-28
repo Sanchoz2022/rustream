@@ -337,6 +337,7 @@ function toast(message, kind = 'info') {
 }
 
 function showLoading() {
+  state.ytmPage = null;
   $('#view').innerHTML = `
     <div class="page">
       <div class="skeleton skeleton-title"></div>
@@ -1109,7 +1110,7 @@ async function renderTracks(seq) {
   state.currentTracks = tracks;
   $('#view').innerHTML = `
     <div class="page">
-      ${pageHeader('Все треки', `${tracks.length} ${plural(tracks.length, 'трек', 'трека', 'треков')}`, {
+      ${pageHeader('Треки', `${tracks.length} ${plural(tracks.length, 'трек', 'трека', 'треков')}`, {
         eyebrow: 'Библиотека',
         actions: `<button class="btn primary" data-action="play-all">${icon('play')} Слушать</button>
                   <button class="btn glass" data-action="shuffle-all">${icon('shuffle')} Перемешать</button>`,
@@ -3024,7 +3025,7 @@ async function renderYtm(seq) {
     return;
   }
 
-  state.ytmLists = state.ytmLists || { history: [], liked: [], search: [] };
+  state.ytmLists = { history: [], liked: [], search: [], ...(state.ytmLists || {}) };
 
   const ytmCover = (track) =>
     `<img src="${api.coverUrl(track.coverArt || track.id, 320)}" alt="" loading="lazy" decoding="async" />`;
@@ -3078,6 +3079,8 @@ async function renderYtm(seq) {
           <p class="muted">${esc(status.account?.name || 'Подключено')}${status.account?.handle ? ` · ${esc(status.account.handle)}` : ''}</p>
         </div>
         <div class="head-actions">
+          <button class="icon-btn" data-action="ytm-refresh" title="Обновить данные">${icon('refresh')}</button>
+          <button class="btn tonal" data-action="ytm-sync-likes">${icon('heart')} Синхронизировать лайки</button>
           <button class="btn tonal" data-action="ytm-liked">${icon('heart')} Обновить лайки</button>
         </div>
       </header>
@@ -3152,27 +3155,31 @@ async function renderYtm(seq) {
   const input = $('#ytm-search-input');
   const results = $('#ytm-results');
 
-  const setSection = (id, list, tracks, emptyText) => {
-    const section = $(id);
+  const emptyEl = $('#ytm-empty');
+
+  const renderShelf = (sectionSelector, list, tracks) => {
+    const section = $(sectionSelector);
     if (!section) return;
-    const host = section.querySelector('div[id]') || section;
+    state.ytmLists[list] = tracks;
+    const host = section.querySelector('div[id]');
+    if (!host) return;
     if (!tracks.length) {
-      section.hidden = emptyText ? false : true;
-      if (emptyText) host.innerHTML = `<div class="empty-inline">${esc(emptyText)}</div>`;
+      section.hidden = true;
+      host.innerHTML = '';
       return;
     }
     section.hidden = false;
     host.innerHTML = ytmShelf(tracks, list);
   };
 
-  const show = (tracks, empty) => {
+  const renderResults = (tracks, query = '') => {
     state.ytmLists.search = tracks;
     results.hidden = false;
     results.innerHTML = tracks.length
       ? `<div class="shelf-head">
           <div>
             <h2>Результаты поиска</h2>
-            <p class="muted">Поток с YouTube — файл в вашу библиотеку не скачивается</p>
+            <p class="muted">${query ? `По запросу «${esc(query)}» · ` : ''}поток с YouTube, файл в библиотеку не скачивается</p>
           </div>
           <div class="head-actions">
             <span class="count-pill">${tracks.length} ${plural(tracks.length, 'трек', 'трека', 'треков')}</span>
@@ -3180,9 +3187,37 @@ async function renderYtm(seq) {
             <button class="btn tonal" data-action="ytm-play-all" data-list="search">${icon('play')} Слушать все</button>
           </div>
         </div>${ytmRows(tracks, 'search')}`
-      : `<div class="empty-inline">${esc(empty)}</div>`;
-    $('#ytm-empty')?.setAttribute('hidden', '');
+      : `<div class="empty-inline">Ничего не найдено${query ? ` по запросу «${esc(query)}»` : ''}</div>`;
+    if (emptyEl) emptyEl.hidden = true;
   };
+
+  // История и лайки перезапрашиваются при входе на вкладку, по кнопке
+  // «Обновить» и когда вкладка снова становится видимой.
+  const reload = async ({ likes = true } = {}) => {
+    const [history, liked] = await Promise.allSettled([
+      api.ytmHistory(40),
+      likes ? api.ytmLiked(50) : Promise.resolve(null),
+    ]);
+    if (seq !== state.renderSeq) return;
+
+    if (history.status === 'fulfilled') {
+      renderShelf('#ytm-history-section', 'history', history.value);
+    }
+    if (liked.status === 'fulfilled' && liked.value) {
+      renderShelf('#ytm-liked-section', 'liked', liked.value);
+    }
+
+    const nothing =
+      !(state.ytmLists.history || []).length && !(state.ytmLists.liked || []).length;
+    if (emptyEl) emptyEl.hidden = !nothing;
+
+    const failed = [history, liked].find((job) => job.status === 'rejected');
+    if (failed && (failed.reason?.status ?? 0) >= 500) {
+      toast(`YouTube Music не ответил: ${failed.reason.message}`, 'warn');
+    }
+  };
+
+  state.ytmPage = { renderShelf, renderResults, reload };
 
   const search = async () => {
     const query = input.value.trim();
@@ -3192,7 +3227,7 @@ async function renderYtm(seq) {
     try {
       const tracks = await api.ytmSearch(query);
       if (seq !== state.renderSeq) return;
-      show(tracks, 'Ничего не найдено');
+      renderResults(tracks, query);
     } catch (error) {
       if (handleAuthError(error)) return;
       results.innerHTML = `<div class="empty-inline">${esc(error.message)} <button class="btn ghost" data-action="ytm-retry">${icon('refresh')} Повторить</button></div>`;
@@ -3213,22 +3248,7 @@ async function renderYtm(seq) {
   });
 
   // Главная вкладки: история из локальной БД + лайки из YouTube.
-  (async () => {
-    const [history, liked] = await Promise.allSettled([api.ytmHistory(40), api.ytmLiked(50)]);
-    if (seq !== state.renderSeq) return;
-
-    if (history.status === 'fulfilled' && history.value.length) {
-      state.ytmLists.history = history.value;
-      setSection('#ytm-history-section', 'history', history.value);
-    }
-    if (liked.status === 'fulfilled' && liked.value.length) {
-      state.ytmLists.liked = liked.value;
-      setSection('#ytm-liked-section', 'liked', liked.value);
-    }
-
-    const nothing = !state.ytmLists.history.length && !state.ytmLists.liked.length;
-    if (nothing) $('#ytm-empty').hidden = false;
-  })();
+  reload();
 }
 
 // ---------------------------------------------------------------------------
@@ -3399,9 +3419,9 @@ document.addEventListener('click', async (event) => {
     }
     try {
       const tracks = await api.ytmSearch(query);
-      state.ytmLists = state.ytmLists || {};
-      state.ytmLists.search = tracks;
-      if (results) {
+      if (state.ytmPage) {
+        state.ytmPage.renderResults(tracks, query);
+      } else if (results) {
         results.innerHTML = tracks.length
           ? `<div class="section-head"><h2>${icon('search')} ${esc(query)}</h2><span class="muted small">${tracks.length}</span></div>${trackList(
               tracks,
@@ -3410,27 +3430,46 @@ document.addEventListener('click', async (event) => {
           : `<div class="empty-inline">Ничего не найдено</div>`;
       }
     } catch (error) {
+      if (handleAuthError(error)) return;
       if (results) results.innerHTML = `<div class="empty-inline">${esc(error.message)}</div>`;
     }
     return;
   }
   if (action === 'ytm-liked') {
-    const section = $('#ytm-liked-section');
     const host = $('#ytm-liked');
     if (host) host.innerHTML = `<div class="empty-inline">Загружаю лайки…</div>`;
     try {
       const tracks = await api.ytmLiked(200);
-      state.ytmLists = state.ytmLists || {};
-      state.ytmLists.liked = tracks;
-      if (section) section.hidden = false;
-      if (host) {
-        host.innerHTML = tracks.length
-          ? trackList(tracks, { showCover: true, rowAction: 'play-ytm-row', rowList: 'liked' })
-          : '<div class="empty-inline">В YouTube Music пока нет лайков</div>';
+      if (state.ytmPage) {
+        state.ytmPage.renderShelf('#ytm-liked-section', 'liked', tracks);
       }
-      toast(`Лайков: ${tracks.length}`);
+      if (!tracks.length) toast('В YouTube Music пока нет лайков', 'warn');
+      else toast(`Лайков: ${tracks.length}`);
     } catch (error) {
+      if (handleAuthError(error)) return;
       if (host) host.innerHTML = `<div class="empty-inline">${esc(error.message)}</div>`;
+    }
+    return;
+  }
+  if (action === 'ytm-refresh') {
+    if (state.ytmPage) await state.ytmPage.reload();
+    else route();
+    toast('Данные обновлены');
+    return;
+  }
+  if (action === 'ytm-sync-likes') {
+    const button = actionEl;
+    if (button) button.disabled = true;
+    try {
+      const result = await api.syncYtmLikes();
+      if (state.ytmPage) await state.ytmPage.reload({ likes: true });
+      const parts = [`в профиль: ${result.addedLocal || 0}`, `в YouTube: ${result.addedYouTube || 0}`];
+      if (result.failed) parts.push(`не удалось: ${result.failed}`);
+      toast(`Лайки синхронизированы · ${parts.join(' · ')}`);
+    } catch (error) {
+      if (!handleAuthError(error)) toast(error.message, 'error');
+    } finally {
+      if (button) button.disabled = false;
     }
     return;
   }
@@ -3918,6 +3957,33 @@ document.addEventListener(
 );
 
 window.addEventListener('hashchange', route);
+
+// Трек заиграл — «Недавно слушали» на вкладке YouTube Music должна догнать.
+let ytmHistoryTimer;
+player.addEventListener('track', () => {
+  if (!location.hash.startsWith('#/ytm')) return;
+  clearTimeout(ytmHistoryTimer);
+  ytmHistoryTimer = setTimeout(() => state.ytmPage?.reload({ likes: false }), 1500);
+});
+
+// Клик по пункту текущей страницы не меняет hash, поэтому hashchange не
+// сработает — перерисовываем вкладку вручную, иначе данные остаются старыми.
+document.addEventListener('click', (event) => {
+  const link = event.target.closest?.('a[data-nav]');
+  if (!link) return;
+  const href = link.getAttribute('href');
+  const current = location.hash || '#/home';
+  if (href === current) {
+    event.preventDefault();
+    route();
+  }
+});
+
+// Возврат на вкладку YouTube Music после прослушивания — подтягиваем историю.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (location.hash.startsWith('#/ytm')) state.ytmPage?.reload({ likes: false });
+});
 
 // Live auto-refill: when the queue ends, ask the server for the next batch.
 player.addEventListener('queueend', async () => {

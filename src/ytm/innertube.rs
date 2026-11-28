@@ -101,6 +101,29 @@ pub async fn liked(
     Ok(parse_songs(&data, limit))
 }
 
+/// Issues `like/like` or `like/removelike` for one video, so a rating set in
+/// the panel is also visible in the YouTube Music account.
+pub async fn set_like(
+    client: &reqwest::Client,
+    cookies: &[Cookie],
+    video_id: &str,
+    liked: bool,
+) -> Result<()> {
+    let endpoint = if liked {
+        "like/like"
+    } else {
+        "like/removelike"
+    };
+    call(
+        client,
+        endpoint,
+        cookies,
+        json!({ "target": { "videoId": video_id } }),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Returns `None` when YouTube treats the cookies as a signed-out visitor.
 pub async fn account(client: &reqwest::Client, cookies: &[Cookie]) -> Result<Option<Account>> {
     let data = call(client, "account/account_menu", cookies, json!({})).await?;

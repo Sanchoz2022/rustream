@@ -360,6 +360,11 @@ export async function ytmHistory(limit = 40) {
   return data?.tracks || [];
 }
 
+/** Сводит лайки профиля и подключённого аккаунта YouTube Music. */
+export function syncYtmLikes() {
+  return jsonFetch('/api/ytm/likes/sync', { method: 'POST' });
+}
+
 
 // --- Состояние плеера (между устройствами) ------------------------------------
 

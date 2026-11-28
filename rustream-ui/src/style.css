@@ -4816,6 +4816,7 @@ h2 {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   padding: 10px;
   border-radius: var(--shape-lg);
   background: var(--surface-container-low);
@@ -4881,17 +4882,19 @@ h2 {
 }
 
 .ytm-card-title {
+  margin: 0;
   font-size: 14px;
   font-weight: 500;
   color: var(--on-surface);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  display: block;
   overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   line-height: 1.3;
 }
 
 .ytm-card-sub {
+  margin: 0;
   font-size: 12px;
   color: var(--on-surface-variant);
   white-space: nowrap;

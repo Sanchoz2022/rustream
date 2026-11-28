@@ -253,6 +253,97 @@ async fn remember(db: &SqlitePool, user_id: &str, songs: &[Song]) -> Result<()> 
     Ok(())
 }
 
+/// Сколько треков понадобилось поменять, чтобы лайки совпали с аккаунтом.
+pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Result<Option<Value>> {
+    let Some(cookies) = load_cookies(db, user_id).await? else {
+        return Ok(None);
+    };
+    let remote = innertube::liked(&state.client, &cookies, 500).await?;
+    remember(db, user_id, &remote).await?;
+
+    let remote_ids: HashSet<&str> = remote.iter().map(|song| song.video_id.as_str()).collect();
+    let starred: Vec<String> = sqlx::query_scalar(
+        "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id LIKE 'ytm-%'",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    let local_ids: HashSet<&str> = starred
+        .iter()
+        .filter_map(|item_id| item_id.strip_prefix(ID_PREFIX))
+        .collect();
+
+    let (to_add_local, to_push) = like_plan(&remote_ids, &local_ids);
+
+    let now = chrono::Utc::now().timestamp();
+    let mut added_local = 0;
+    for video_id in to_add_local {
+        sqlx::query(
+            "INSERT OR IGNORE INTO stars (user_id, item_id, item_type, created_at)
+             VALUES (?, ?, 'track', ?)",
+        )
+        .bind(user_id)
+        .bind(format!("{ID_PREFIX}{video_id}"))
+        .bind(now)
+        .execute(db)
+        .await?;
+        added_local += 1;
+    }
+
+    let mut added_youtube = 0;
+    let mut failed = 0;
+    for video_id in to_push {
+        match innertube::set_like(&state.client, &cookies, video_id, true).await {
+            Ok(()) => added_youtube += 1,
+            Err(error) => {
+                tracing::warn!("YouTube Music: не удалось поставить лайк {video_id}: {error:#}");
+                failed += 1;
+            }
+        }
+    }
+
+    Ok(Some(json!({
+        "likedOnYouTube": remote_ids.len(),
+        "addedLocal": added_local,
+        "addedYouTube": added_youtube,
+        "failed": failed,
+    })))
+}
+
+/// Что именно должен поменять обмен лайками: треки, которых нет в профиле,
+/// и профильные звёзды, которых нет в аккаунте YouTube.
+pub(crate) fn like_plan<'a>(
+    remote: &HashSet<&'a str>,
+    local: &HashSet<&'a str>,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    (
+        remote
+            .iter()
+            .copied()
+            .filter(|id| !local.contains(id))
+            .collect(),
+        local
+            .iter()
+            .copied()
+            .filter(|id| !remote.contains(id))
+            .collect(),
+    )
+}
+
+/// One rating from the panel, forwarded to the connected account.
+pub async fn push_like(
+    state: &YtmState,
+    db: &SqlitePool,
+    user_id: &str,
+    video_id: &str,
+    liked: bool,
+) -> Result<()> {
+    if let Some(cookies) = load_cookies(db, user_id).await? {
+        innertube::set_like(&state.client, &cookies, video_id, liked).await?;
+    }
+    Ok(())
+}
+
 /// Треки YouTube, которые этот профиль уже слушал или находил.
 /// Живёт в локальной БД, поэтому доступен без похода в YouTube —
 /// это и есть «главная» вкладки YouTube до первого поиска.
@@ -887,5 +978,24 @@ mod tests {
         assert_eq!(video_id("ytm-short"), None);
         assert_eq!(video_id("9RfVp-GhKfs"), None);
         assert_eq!(video_id("ytm-abc.def/ghi"), None);
+    }
+
+    #[test]
+    fn like_plan_adds_both_directions() {
+        let remote: HashSet<&str> = ["aaa", "bbb", "ccc"].into_iter().collect();
+        let local: HashSet<&str> = ["bbb", "ccc", "ddd"].into_iter().collect();
+        let (mut to_add_local, mut to_push) = like_plan(&remote, &local);
+        to_add_local.sort_unstable();
+        to_push.sort_unstable();
+        assert_eq!(to_add_local, vec!["aaa"]);
+        assert_eq!(to_push, vec!["ddd"]);
+    }
+
+    #[test]
+    fn like_plan_is_empty_when_likes_match() {
+        let both: HashSet<&str> = ["aaa", "bbb"].into_iter().collect();
+        let (to_add_local, to_push) = like_plan(&both, &both);
+        assert!(to_add_local.is_empty());
+        assert!(to_push.is_empty());
     }
 }
