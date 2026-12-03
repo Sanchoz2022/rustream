@@ -6,6 +6,9 @@ use axum::{
 use std::path::Path;
 use tokio_util::io::ReaderStream;
 
+/// Размер чанка чтения локальных файлов: 256 КиБ вместо дефолтных 8 КиБ.
+const READ_CAPACITY: usize = 256 * 1024;
+
 /// Serve a local library track by id. Used by both `/stream/:id` and the
 /// Subsonic `/rest/stream.view` endpoint (which must not redirect, or clients
 /// lose their credentials).
@@ -61,7 +64,10 @@ pub async fn serve_file(
         }
     }
 
-    let stream = ReaderStream::new(file);
+    // Крупный буфер чтения: дефолтные 8 КиБ на каждый чанк — сотни лишних
+    // системных вызовов на трек; 256 КиБ держат диск и сокет занятыми полезной
+    // работой, что заметно на мобильных клиентах с их Range-запросами.
+    let stream = ReaderStream::with_capacity(file, READ_CAPACITY);
     let body = Body::from_stream(stream);
 
     Response::builder()
@@ -170,7 +176,7 @@ async fn stream_range(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let limited = file.take(length);
-    let stream = ReaderStream::new(limited);
+    let stream = ReaderStream::with_capacity(limited, READ_CAPACITY);
     let body = Body::from_stream(stream);
 
     Response::builder()

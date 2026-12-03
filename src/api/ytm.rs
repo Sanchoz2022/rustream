@@ -136,6 +136,29 @@ pub async fn api_search(
         return Json(json!({ "tracks": [] })).into_response();
     }
     let limit = limit(&params);
+    let (db, config) = {
+        let state = state.read().await;
+        (state.db.clone(), state.config.clone())
+    };
+    // Профиль без подключённых cookies тоже должен искать: метаданные в
+    // теневой БД общие, а стрим публичных треков резолвится анонимно.
+    if !config.ytm_enabled {
+        return fail_code(
+            StatusCode::NOT_FOUND,
+            "ytm_disabled",
+            "YouTube Music отключён на этом сервере",
+        );
+    }
+    let connected = ytm::load_cookies(&db, &user.user_id)
+        .await
+        .map(|cookies| cookies.is_some())
+        .unwrap_or(false);
+    if !connected {
+        return match ytm::search_shadow(&db, Some(&user.user_id), &query, limit).await {
+            Ok(tracks) => Json(json!({ "tracks": tracks })).into_response(),
+            Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        };
+    }
     listing(state, user.user_id, Listing::Search(query), limit).await
 }
 

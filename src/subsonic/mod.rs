@@ -1781,15 +1781,55 @@ async fn search3(
         )
         .collect();
 
-    // YouTube Music results are appended for the signed-in profile, so mobile
-    // clients find them through the same search box. A slow or broken YouTube
-    // must never delay the local results.
+    // Локальные альбомы сразу в JSON, чтобы YTM-альбомы дописать в тот же
+    // список: локальные первыми, YTM после, отсортированные по названию.
+    let mut album_list: Vec<Value> = albums
+        .into_iter()
+        .map(
+            |(album_id, title, artist, artist_id, count, duration_ms, year, created)| {
+                album_json(
+                    &album_id,
+                    &title,
+                    &artist,
+                    &artist_id,
+                    count,
+                    duration_ms / 1000,
+                    year,
+                    created,
+                )
+            },
+        )
+        .collect();
+
+    // YouTube Music: сначала мгновенный поиск по теневой БД — всё, что сервер
+    // уже видел (поиски, лайки, радио, рекомендации), находится без сети и
+    // с уже проставленными звёздами. Затем живой поиск InnerTube добавляет
+    // свежие треки без дублей; общий бюджет — 4 секунды, чтобы медленный или
+    // сломанный YouTube не задерживал ответ и не рвал мобильных клиентов.
     let mut song_list = song_list;
     let (config, ytm) = {
         let state = state.read().await;
         (state.config.clone(), state.ytm.clone())
     };
     if config.ytm_enabled {
+        let mut seen: HashSet<String> = song_list
+            .iter()
+            .filter_map(|song| song["id"].as_str())
+            .map(String::from)
+            .collect();
+        match crate::ytm::search_shadow(&db, Some(&user.user_id), &query, song_count as usize).await
+        {
+            Ok(tracks) => {
+                for track in tracks {
+                    if let Some(id) = track["id"].as_str() {
+                        seen.insert(id.to_string());
+                    }
+                    song_list.push(track);
+                }
+            }
+            Err(error) => tracing::debug!("YouTube Music shadow search failed: {error:#}"),
+        }
+
         let request = crate::ytm::list(
             &ytm,
             &db,
@@ -1800,7 +1840,41 @@ async fn search3(
         if let Ok(Ok(Some(tracks))) =
             tokio::time::timeout(std::time::Duration::from_secs(4), request).await
         {
-            song_list.extend(tracks);
+            song_list.extend(
+                tracks
+                    .into_iter()
+                    .filter(|track| track["id"].as_str().is_none_or(|id| !seen.contains(id))),
+            );
+        }
+
+        // Виртуальные альбомы YouTube Music: запрос попадает и в каталог,
+        // собранный из теневой БД. Локальные альбомы остаются первыми,
+        // YTM-альбомы идут после, отсортированные по названию.
+        if let Ok(mut ytm_albums) = crate::ytm::albums(&db).await {
+            let needle = query.to_lowercase();
+            ytm_albums.retain(|album| {
+                album.album.to_lowercase().contains(&needle)
+                    || album.artist.to_lowercase().contains(&needle)
+            });
+            ytm_albums.sort_by(|a, b| {
+                a.album
+                    .to_lowercase()
+                    .cmp(&b.album.to_lowercase())
+                    .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
+            });
+            ytm_albums.truncate(album_count as usize);
+            for album in ytm_albums {
+                album_list.push(album_json(
+                    &album.id,
+                    &album.album,
+                    &album.artist,
+                    crate::ytm::ARTIST_ID,
+                    album.track_count,
+                    album.duration_ms / 1000,
+                    None,
+                    album.created_at,
+                ));
+            }
         }
     }
 
@@ -1809,12 +1883,7 @@ async fn search3(
             .into_iter()
             .map(|(id, name, count)| artist_json(&id, &name, count))
             .collect::<Vec<_>>(),
-        "album": albums
-            .into_iter()
-            .map(|(id, title, artist, artist_id, count, duration_ms, year, created)| {
-                album_json(&id, &title, &artist, &artist_id, count, duration_ms / 1000, year, created)
-            })
-            .collect::<Vec<_>>(),
+        "album": album_list,
         "song": song_list
     });
 
@@ -2885,7 +2954,7 @@ async fn scrobble(
                     .await;
                 }
             }
-            crate::scrobble::now_playing(&db, &config, &user.user_id, &info).await;
+            crate::scrobble::now_playing(&db, &config, &user.user_id, id, &info).await;
             continue;
         }
 

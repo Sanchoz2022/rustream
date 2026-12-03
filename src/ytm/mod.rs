@@ -34,7 +34,12 @@ pub const ARTIST_NAME: &str = "YouTube Music";
 pub const ALBUM_PREFIX: &str = "ytm-album-";
 /// googlevideo throttles long un-ranged downloads to real-time speed, but
 /// serves small ranges at full speed, so everything is fetched in chunks.
-const CHUNK: u64 = 1024 * 1024;
+/// 2 МиБ — крупный кусок, который CDN отдаёт на полной скорости, и при этом
+/// достаточно мелкий, чтобы Range-запросы не душились.
+const CHUNK: u64 = 2 * 1024 * 1024;
+/// Сколько Range-запросов к CDN держать в полёте одновременно при проксировании
+/// потока: пока плеер читает один кусок, следующий уже качается.
+const PIPELINE_DEPTH: usize = 2;
 const RESOLVE_TTL: Duration = Duration::from_secs(4 * 3600);
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -225,11 +230,113 @@ pub async fn list(
         return Ok(None);
     };
     let songs = match listing {
-        Listing::Search(query) => innertube::search(&state.client, &cookies, &query, limit).await?,
+        Listing::Search(query) => {
+            // Теневая БД даёт мгновенный результат без сети: всё, что сервер
+            // уже видел (поиски, лайки, радио, рекомендации), находится даже
+            // когда YouTube отвечает медленно. Живой поиск добавляет свежее
+            // поверх, без дублей.
+            let mut songs = shadow_songs(db, &query, limit).await?;
+            let live = innertube::search(&state.client, &cookies, &query, limit).await?;
+            for song in live {
+                if !songs
+                    .iter()
+                    .any(|existing| existing.video_id == song.video_id)
+                {
+                    songs.push(song);
+                }
+            }
+            songs
+        }
         Listing::Liked => innertube::liked(&state.client, &cookies, limit).await?,
     };
     remember(db, &songs).await?;
     Ok(Some(songs.iter().map(song_json).collect()))
+}
+
+/// `%запрос%` для LIKE с ESCAPE '\': экранируем сам бэкслеш, затем % и _.
+fn like_pattern(query: &str) -> String {
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+/// Строки теневой БД в форме `Song`. Сначала совпадения по префиксу названия,
+/// дальше по алфавиту — порядок предсказуем и не зависит от времени запроса.
+async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<Song>> {
+    let pattern = like_pattern(query);
+    let prefix = pattern.trim_start_matches('%').to_string();
+    let rows: Vec<(String, String, String, String, i64, String)> = sqlx::query_as(
+        "SELECT video_id, title, artist, album, duration_ms, thumbnail
+         FROM ytm_tracks
+         WHERE title LIKE ? ESCAPE '\\'
+            OR artist LIKE ? ESCAPE '\\'
+            OR album LIKE ? ESCAPE '\\'
+         ORDER BY CASE WHEN title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
+                  title COLLATE NOCASE
+         LIMIT ?",
+    )
+    .bind(&pattern)
+    .bind(&pattern)
+    .bind(&pattern)
+    .bind(&prefix)
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(video_id, title, artist, album, duration_ms, thumbnail)| Song {
+                video_id,
+                title,
+                artist,
+                album,
+                duration_secs: duration_ms / 1000,
+                thumbnail,
+            },
+        )
+        .collect())
+}
+
+/// Мгновенный поиск по теневой БД в форме Subsonic, без обращения к сети.
+/// Метаданные общие, поэтому работает и для профилей без подключённых cookies;
+/// `starred` подставляется, когда передан пользователь.
+pub async fn search_shadow(
+    db: &SqlitePool,
+    user_id: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let songs = shadow_songs(db, query, limit).await?;
+    let starred: HashSet<String> = match user_id {
+        Some(user_id) => sqlx::query_scalar(
+            "SELECT item_id FROM stars
+             WHERE user_id = ? AND item_type = 'track' AND item_id LIKE 'ytm-%'",
+        )
+        .bind(user_id)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect(),
+        None => HashSet::new(),
+    };
+    Ok(songs
+        .iter()
+        .map(|song| {
+            let id = format!("{ID_PREFIX}{}", song.video_id);
+            track_json(
+                &song.video_id,
+                &song.title,
+                &song.artist,
+                &song.album,
+                song.duration_secs * 1000,
+                starred.contains(&id),
+                0,
+            )
+        })
+        .collect())
 }
 
 /// Анонимный поиск YouTube Music (без cookies профиля). Служит резолверу
@@ -249,6 +356,9 @@ pub async fn search_global(
 
 /// Store metadata in the shared shadow DB so stream, cover and scrobble
 /// requests can find the song later without asking YouTube again.
+/// Апсерт аккуратный: пустые значения и плейсхолдер-артист «YouTube Music»
+/// (радио и загруженные видео без страницы артиста) не затирают хорошие
+/// метаданные, уже собранные из поиска или лайков.
 async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let mut tx = db.begin().await?;
@@ -260,9 +370,15 @@ async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
             "INSERT INTO ytm_tracks (video_id, title, artist, album, duration_ms, thumbnail, created_at, last_used_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (video_id) DO UPDATE SET
-                title = excluded.title, artist = excluded.artist,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE ytm_tracks.title END,
+                artist = CASE
+                    WHEN excluded.artist != '' AND excluded.artist != ? THEN excluded.artist
+                    ELSE ytm_tracks.artist END,
                 album = CASE WHEN excluded.album != '' THEN excluded.album ELSE ytm_tracks.album END,
-                duration_ms = excluded.duration_ms, thumbnail = excluded.thumbnail",
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
+                                   ELSE ytm_tracks.duration_ms END,
+                thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail
+                                 ELSE ytm_tracks.thumbnail END",
         )
         .bind(&song.video_id)
         .bind(&song.title)
@@ -272,6 +388,7 @@ async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
         .bind(&song.thumbnail)
         .bind(now)
         .bind(now)
+        .bind(ARTIST_NAME)
         .execute(&mut *tx)
         .await?;
     }
@@ -603,7 +720,14 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
             created_at: created,
         })
         .collect();
-    albums.sort_by(|a, b| a.album.cmp(&b.album));
+    // Без регистрозависимости «ok computer» и «OK Computer» разлетелись бы по
+    // разным местам списка; внутри одного названия — по артисту.
+    albums.sort_by(|a, b| {
+        a.album
+            .to_lowercase()
+            .cmp(&b.album.to_lowercase())
+            .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
+    });
     Ok(albums)
 }
 
@@ -779,12 +903,34 @@ pub async fn serve_stream(
     if !config.ytm_enabled {
         return Err(StatusCode::NOT_FOUND);
     }
-    // Live-fallback: метаданных нет в теневой БД — пробуем достать вживую.
-    // Это тот самый «поток, который вживую дёргает YouTube Music». Но звук не
-    // должен зависеть от метаданных: YouTube иногда отказывает в player без
-    // логина (антибот), а yt-dlp тот же трек резолвит анонимно.
-    if ensure_meta(state, db, user_id, video_id).await.is_err() {
-        tracing::debug!("YouTube Music meta unavailable for {video_id}; streaming anyway");
+    // Live-fallback: метаданных нет в теневой БД — достаём их вживую, но в
+    // фоне. Звук не должен ждать сетевого обхода InnerTube: стрим разрешается
+    // параллельно, а обложка/скробблинг/поиск доедут следом и лягут в общую
+    // теневую БД. Это тот самый «поток, который вживую дёргает YouTube
+    // Music». Но звук не зависит от метаданных: YouTube иногда отказывает в
+    // player без логина (антибот), а yt-dlp тот же трек резолвит анонимно.
+    if track_meta(db, video_id).await.is_none() {
+        let client = state.client.clone();
+        let db = db.clone();
+        let user_id = user_id.to_string();
+        let video_id = video_id.to_string();
+        tokio::spawn(async move {
+            let cookies = load_cookies(&db, &user_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            match innertube::song_meta(&client, &cookies, &video_id).await {
+                Ok(song) => {
+                    if let Err(error) = remember(&db, &[song]).await {
+                        tracing::debug!("YouTube Music meta save failed for {video_id}: {error:#}");
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!("YouTube Music meta unavailable for {video_id}: {error:#}")
+                }
+            }
+        });
     }
 
     touch(db, video_id).await;
@@ -836,14 +982,19 @@ async fn resolve(
         }
     }
 
-    let cookie_file = write_cookie_file(cookies).await?;
-    let first = run_ytdlp(config, video_id, Some(&cookie_file)).await;
-    tokio::fs::remove_file(&cookie_file).await.ok();
-
     // Cookies из профиля могут протухнуть (SAPISID легко инвалидируется
     // сменой пароля или выходом из аккаунта). Тогда yt-dlp завершается с
     // ошибкой, хотя публичный трек прекрасно резолвится анонимно. Поэтому
     // вторая попытка — без cookies: пользователь получает звук, а не 502.
+    // Анонимным профилем cookie-файл не пишем вовсе.
+    let first = if cookies.is_empty() {
+        run_ytdlp(config, video_id, None).await
+    } else {
+        let cookie_file = write_cookie_file(cookies).await?;
+        let output = run_ytdlp(config, video_id, Some(&cookie_file)).await;
+        tokio::fs::remove_file(&cookie_file).await.ok();
+        output
+    };
     let output = match first {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
@@ -991,6 +1142,10 @@ async fn fetch_chunk(client: &reqwest::Client, url: &str, start: u64, end: u64) 
 }
 
 /// Serve the requested byte range by fetching it from the CDN in chunks.
+/// Chunk'и идут конвейером: пока плеер читает один кусок, следующие уже
+/// качаются (`PIPELINE_DEPTH` запросов в полёте — HTTP/2 googlevideo
+/// мультиплексирует их в одном соединении). Плеер больше не ждёт сетевой
+/// обход между 1-МиБ кусками, поэтому буферизация и перемотка заметно живее.
 fn proxy(state: &YtmState, resolved: &Resolved, headers: &HeaderMap) -> Response {
     let size = resolved.size;
     let requested = headers
@@ -1011,23 +1166,85 @@ fn proxy(state: &YtmState, resolved: &Resolved, headers: &HeaderMap) -> Response
 
     let client = state.client.clone();
     let url = resolved.url.clone();
-    let stream = futures_util::stream::unfold(start, move |position| {
-        let client = client.clone();
-        let url = url.clone();
-        async move {
-            if position > end {
-                return None;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(PIPELINE_DEPTH);
+    tokio::spawn(async move {
+        // Окна по CHUNK бьём заранее; недочитанное окно (CDN отдал меньше)
+        // возвращается в голову очереди и запрашивается с фактической позиции.
+        let mut windows: std::collections::VecDeque<(u64, u64)> = Default::default();
+        let mut window_start = start;
+        while window_start <= end {
+            let window_end = (window_start + CHUNK - 1).min(end);
+            windows.push_back((window_start, window_end));
+            window_start = window_end + 1;
+        }
+
+        type Fetch = tokio::task::JoinHandle<Result<Bytes, anyhow::Error>>;
+        let mut inflight: std::collections::VecDeque<(u64, u64, Fetch)> = Default::default();
+        // Результаты приходят в порядке завершения запросов, а отдавать
+        // плееру нужно строго по позициям: корректирующее окно может
+        // завершиться позже соседа справа. Готовые куски ждут своей очереди
+        // в буфере, ключ — стартовая позиция.
+        let mut ready: std::collections::BTreeMap<u64, Bytes> = Default::default();
+        let mut next_send = start;
+
+        'outer: loop {
+            while inflight.len() < PIPELINE_DEPTH {
+                let Some((window_start, window_end)) = windows.pop_front() else {
+                    break;
+                };
+                let client = client.clone();
+                let url = url.clone();
+                inflight.push_back((
+                    window_start,
+                    window_end,
+                    tokio::spawn(async move {
+                        fetch_chunk(&client, &url, window_start, window_end).await
+                    }),
+                ));
             }
-            let chunk_end = (position + CHUNK - 1).min(end);
-            match fetch_chunk(&client, &url, position, chunk_end).await {
+
+            let Some((window_start, window_end, handle)) = inflight.pop_front() else {
+                break;
+            };
+            let result = handle
+                .await
+                .unwrap_or_else(|join_error| Err(anyhow!("chunk task failed: {join_error}")));
+            match result {
                 Ok(bytes) if !bytes.is_empty() => {
-                    let next = position + bytes.len() as u64;
-                    Some((Ok::<Bytes, std::io::Error>(bytes), next))
+                    let expected = window_end - window_start + 1;
+                    if (bytes.len() as u64) < expected {
+                        // Недочитанное окно запрашиваем заново с фактической
+                        // позиции — оно встанет в голову очереди.
+                        windows.push_front((window_start + bytes.len() as u64, window_end));
+                    }
+                    ready.insert(window_start, bytes);
+                    while let Some(chunk) = ready.remove(&next_send) {
+                        next_send += chunk.len() as u64;
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break 'outer;
+                        }
+                    }
                 }
-                Ok(_) => None,
-                Err(error) => Some((Err(std::io::Error::other(error.to_string())), end + 1)),
+                Ok(_) => break,
+                Err(error) => {
+                    let _ = tx.send(Err(std::io::Error::other(error.to_string()))).await;
+                    break;
+                }
             }
         }
+        // Хвост: готовые куски, не дошедшие до своего хода (усечение потока
+        // пустым ответом посреди окна и т.п.).
+        while let Some(chunk) = ready.remove(&next_send) {
+            if tx.send(Ok(chunk)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Канал как поток: производитель качает наперёд, потребитель (axum)
+    // просто вычитывает готовые куски.
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     });
 
     let mut builder = Response::builder()
@@ -1171,6 +1388,92 @@ async fn evict(db: &SqlitePool, cache_dir: &Path, max_bytes: u64) -> Result<()> 
 mod tests {
     use super::*;
 
+    /// Конвейер прокси против фейкового «CDN» на localhost: сервер режет
+    /// любой Range-ответ до 1 МиБ (как googlevideo режет длинные окна),
+    /// поэтому проверяются и сшивка нескольких окон по CHUNK, и коррекция
+    /// коротких чтений, и побайтовая точность результата. Работает без сети.
+    #[tokio::test]
+    async fn proxy_pipelines_multi_window_and_corrects_short_reads() {
+        // 5 МиБ детерминированных байт: три окна по CHUNK (2+2+1), каждое
+        // сервер отдаёт не длиннее 1 МиБ за ответ.
+        let data: Vec<u8> = (0..5 * 1024 * 1024u64).map(|i| (i % 251) as u8).collect();
+        let data = std::sync::Arc::new(data);
+        let size = data.len() as u64;
+
+        async fn range_slice(
+            data: std::sync::Arc<Vec<u8>>,
+            headers: HeaderMap,
+        ) -> axum::response::Response {
+            let size = data.len() as u64;
+            let (start, end) = headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| crate::streaming::parse_range(value, size))
+                .unwrap_or((0, size - 1));
+            let cap_end = (start + 1024 * 1024 - 1).min(end);
+            let slice = &data[start as usize..=(cap_end as usize)];
+            (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_TYPE, "audio/mp4"),
+                    (
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{cap_end}/{size}").as_str(),
+                    ),
+                ],
+                Bytes::copy_from_slice(slice),
+            )
+                .into_response()
+        }
+
+        let server_data = data.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |headers: HeaderMap| {
+                let data = server_data.clone();
+                async move { range_slice(data, headers).await }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = YtmState::new(None).unwrap();
+        let resolved = Resolved {
+            url: format!("http://127.0.0.1:{port}/"),
+            ext: "m4a".into(),
+            size,
+            at: Instant::now(),
+        };
+
+        // Весь «трек» разом: 3 окна, из них два сервер отдаёт с усечением.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=0-5242879".parse().unwrap());
+        let response = proxy(&state, &resolved, &headers);
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-5242879/5242880")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), data.len(), "длина после сшивки окон");
+        assert!(body.as_ref() == data.as_slice(), "байты совпадают");
+
+        // Диапазон из середины — ровно те же байты, что у источника.
+        headers.insert(header::RANGE, "bytes=3145728-4194303".parse().unwrap());
+        let response = proxy(&state, &resolved, &headers);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 1024 * 1024);
+        assert_eq!(body.as_ref(), &data[3145728..=4194303]);
+    }
+
     /// End-to-end check of the parts that touch the real CDN. Needs network
     /// access and yt-dlp: `cargo test -- --ignored`.
     #[tokio::test]
@@ -1283,6 +1586,103 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0]["albumId"], albums[0].id);
         assert_eq!(tracks[0]["artistId"], ARTIST_ID);
+    }
+
+    #[tokio::test]
+    async fn remember_does_not_downgrade_good_metadata() {
+        let db = crate::db::test_pool().await;
+        let good = Song {
+            video_id: "9bZkp7q19f0".into(),
+            title: "Karma Police".into(),
+            artist: "Radiohead".into(),
+            album: "OK Computer".into(),
+            duration_secs: 261,
+            thumbnail: "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg".into(),
+        };
+        remember(&db, std::slice::from_ref(&good)).await.unwrap();
+
+        // Радио и загруженные видео приходят с плейсхолдер-артистом, пустым
+        // альбомом, нулевой длительностью и без обложки — это не должно
+        // портить запись, собранную из поиска.
+        let noisy = Song {
+            artist: ARTIST_NAME.into(),
+            album: "".into(),
+            duration_secs: 0,
+            thumbnail: "".into(),
+            ..good
+        };
+        remember(&db, &[noisy]).await.unwrap();
+
+        let meta = track_meta(&db, "9bZkp7q19f0").await.unwrap();
+        assert_eq!(meta.artist, "Radiohead");
+        assert_eq!(meta.album, "OK Computer");
+        assert_eq!(meta.duration_ms, 261_000);
+        assert_eq!(
+            meta.thumbnail,
+            "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg"
+        );
+    }
+
+    #[tokio::test]
+    async fn shadow_search_matches_and_sorts() {
+        let db = crate::db::test_pool().await;
+        let song = |id: &str, title: &str, artist: &str, album: &str| Song {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration_secs: 200,
+            thumbnail: String::new(),
+        };
+        remember(
+            &db,
+            &[
+                song("aaaaaaaaaaa", "Reckoner", "Radiohead", "In Rainbows"),
+                song("bbbbbbbbbbb", "Radio Song", "R.E.M.", "Out of Time"),
+                song("ccccccccccc", "Creep", "Radiohead", ""),
+            ],
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO stars (user_id, item_id, item_type, created_at)
+             VALUES ('u1', 'ytm-ccccccccccc', 'track', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let tracks = search_shadow(&db, Some("u1"), "radio", 10).await.unwrap();
+        // Совпадения: «Radio Song» (префикс названия), Creep и Reckoner
+        // (артист Radiohead). Префикс поднимает «Radio Song», дальше по
+        // алфавиту без регистра.
+        let titles: Vec<&str> = tracks
+            .iter()
+            .filter_map(|track| track["title"].as_str())
+            .collect();
+        assert_eq!(titles, vec!["Radio Song", "Creep", "Reckoner"]);
+        // Звезда подставляется из таблицы звёзд профиля (звёздили «Creep»).
+        assert_eq!(tracks[1]["starred"], serde_json::json!(""));
+        assert_eq!(tracks[0]["starred"], Value::Null);
+        assert_eq!(tracks[2]["starred"], Value::Null);
+
+        // Поиск по альбому тоже работает.
+        let by_album = search_shadow(&db, None, "in rainbows", 10).await.unwrap();
+        assert_eq!(by_album.len(), 1);
+        assert_eq!(by_album[0]["title"], "Reckoner");
+        // Без пользователя звезды не подставляются вовсе.
+        assert_eq!(by_album[0]["starred"], Value::Null);
+    }
+
+    #[test]
+    fn like_pattern_escapes_wildcards() {
+        assert_eq!(like_pattern("creep"), "%creep%");
+        assert_eq!(like_pattern("a_b%c"), "%a\\_b\\%c%");
+        assert_eq!(like_pattern("back\\slash"), "%back\\\\slash%");
+        // Запрос, начинающийся с %, не теряет экранирование в префиксном бусте.
+        let pattern = like_pattern("%ok");
+        assert_eq!(pattern, "%\\%ok%");
+        assert_eq!(pattern.trim_start_matches('%'), "\\%ok%");
     }
 
     #[test]

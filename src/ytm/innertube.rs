@@ -261,7 +261,8 @@ fn parse_song_meta(data: &Value, video_id: &str) -> Result<Song> {
         artist: details
             .get("author")
             .and_then(Value::as_str)
-            .unwrap_or("YouTube Music")
+            .filter(|author| !author.is_empty())
+            .unwrap_or(super::ARTIST_NAME)
             .to_string(),
         album: String::new(),
         duration_secs,
@@ -351,7 +352,7 @@ fn parse_radio_item(item: &Value) -> Option<Song> {
         video_id,
         title,
         artist: if artists.is_empty() {
-            "YouTube Music".to_string()
+            super::ARTIST_NAME.to_string()
         } else {
             artists.join(", ")
         },
@@ -449,7 +450,7 @@ fn parse_item(item: &Value) -> Option<Song> {
         video_id,
         title,
         artist: if artists.is_empty() {
-            "YouTube Music".to_string()
+            super::ARTIST_NAME.to_string()
         } else {
             artists.join(", ")
         },

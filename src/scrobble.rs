@@ -159,8 +159,16 @@ pub async fn queue_submission(
 /// submission=false (Now Playing): в историю не пишем — клиентский предзагруз
 /// буфера не должен засорять статистику. Если у пользователя подключён
 /// ListenBrainz и скробблинг включён, асинхронно отправляем playing_now.
-pub async fn now_playing(db: &SqlitePool, config: &Config, user_id: &str, info: &TrackInfo) {
-    let Some(token) = lb_token_if_allowed(db, user_id, "").await else {
+/// `track_id` нужен, чтобы переключатель «не скробблить YouTube» действовал
+/// и на Now Playing, а не только на сабмишены.
+pub async fn now_playing(
+    db: &SqlitePool,
+    config: &Config,
+    user_id: &str,
+    track_id: &str,
+    info: &TrackInfo,
+) {
+    let Some(token) = lb_token_if_allowed(db, user_id, track_id).await else {
         return;
     };
     let listen = crate::lb::LbListen {
