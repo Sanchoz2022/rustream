@@ -14,7 +14,7 @@ use axum::{
     Extension, Json, Router,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -63,8 +63,8 @@ pub fn routes(state: Arc<RwLock<AppState>>) -> Router<Arc<RwLock<AppState>>> {
     route!("/getAlbumInfo", get_album_info);
     route!("/getAlbumInfo2", get_album_info);
     route!("/getTopSongs", get_top_songs);
-    route!("/getSimilarSongs", get_random_songs);
-    route!("/getSimilarSongs2", get_random_songs);
+    route!("/getSimilarSongs", get_similar_songs);
+    route!("/getSimilarSongs2", get_similar_songs);
     route!("/getAlbum", get_album);
     route!("/getSong", get_song);
     route!("/getAlbumList", get_album_list);
@@ -466,6 +466,39 @@ pub(crate) fn song_json(
     })
 }
 
+/// Трек YouTube Music в полной форме Subsonic: с виртуальными albumId /
+/// artistId, чтобы клиенты могли открыть альбом и артиста. Метаданные
+/// приходят из теневой БД.
+fn ytm_song_json(meta: &crate::ytm::TrackMeta, starred: bool) -> Value {
+    let id = format!("{}{}", crate::ytm::ID_PREFIX, meta.video_id);
+    let album_id = crate::ytm::album_id_for(&meta.artist, &meta.album);
+    json!({
+        "id": id,
+        "parent": album_id,
+        "isDir": false,
+        "title": meta.title,
+        "album": meta.album,
+        "albumId": album_id,
+        "artist": meta.artist,
+        "artistId": crate::ytm::ARTIST_ID,
+        "coverArt": id,
+        "track": Value::Null,
+        "year": Value::Null,
+        "duration": meta.duration_ms / 1000,
+        "bitRate": Value::Null,
+        "size": Value::Null,
+        "suffix": "m4a",
+        "contentType": "audio/mp4",
+        "isVideo": false,
+        "path": "",
+        "type": "music",
+        "source": "ytm",
+        "created": chrono::DateTime::from_timestamp(meta.created_at, 0)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        "starred": if starred { Some("") } else { None },
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Basic endpoints
 // ---------------------------------------------------------------------------
@@ -518,7 +551,10 @@ async fn open_subsonic_extensions(Query(_params): Query<HashMap<String, String>>
 // Artists
 // ---------------------------------------------------------------------------
 
-async fn load_index(db: &sqlx::SqlitePool) -> Result<Vec<Value>, Json<Value>> {
+async fn load_index(
+    db: &sqlx::SqlitePool,
+    ytm_album_count: i64,
+) -> Result<Vec<Value>, Json<Value>> {
     let rows: Vec<(String, String, i64)> = match sqlx::query_as(
         "SELECT artist_id, name, album_count FROM artists ORDER BY name COLLATE NOCASE",
     )
@@ -554,10 +590,33 @@ async fn load_index(db: &sqlx::SqlitePool) -> Result<Vec<Value>, Json<Value>> {
             .push(artist_json(&id, &name, album_count));
     }
 
+    // Виртуальный артист «YouTube Music»: под ним — альбомы из теневой БД
+    // метаданных. Мобильные клиенты открывают его как обычного артиста.
+    if ytm_album_count > 0 {
+        groups.entry("Y".to_string()).or_default().push(artist_json(
+            crate::ytm::ARTIST_ID,
+            crate::ytm::ARTIST_NAME,
+            ytm_album_count,
+        ));
+    }
+
     Ok(groups
         .into_iter()
         .map(|(name, artists)| json!({ "name": name, "artist": artists }))
         .collect())
+}
+
+/// Сколько виртуальных альбомов YouTube Music накопилось в теневой БД.
+async fn ytm_album_count(db: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (
+             SELECT artist, CASE WHEN album = '' THEN 'x' ELSE album END AS a
+             FROM ytm_tracks GROUP BY artist, a
+         )",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(0)
 }
 
 async fn get_indexes(
@@ -565,7 +624,13 @@ async fn get_indexes(
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
-    match load_index(&db).await {
+    let config = state.read().await.config.clone();
+    let ytm_count = if config.ytm_enabled {
+        ytm_album_count(&db).await
+    } else {
+        0
+    };
+    match load_index(&db, ytm_count).await {
         Ok(index) => ok(json!({
             "indexes": { "ignoredArticles": "", "index": index }
         })),
@@ -578,7 +643,13 @@ async fn get_artists(
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
-    match load_index(&db).await {
+    let config = state.read().await.config.clone();
+    let ytm_count = if config.ytm_enabled {
+        ytm_album_count(&db).await
+    } else {
+        0
+    };
+    match load_index(&db, ytm_count).await {
         Ok(index) => ok(json!({
             "artists": { "ignoredArticles": "", "index": index }
         })),
@@ -594,6 +665,35 @@ async fn get_artist(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+
+    // Виртуальный артист: альбомы собираются из теневой БД YouTube Music.
+    if id == crate::ytm::ARTIST_ID {
+        let albums = crate::ytm::albums(&db).await.unwrap_or_default();
+        let album_list: Vec<Value> = albums
+            .iter()
+            .map(|album| {
+                album_json(
+                    &album.id,
+                    &album.album,
+                    &album.artist,
+                    crate::ytm::ARTIST_ID,
+                    album.track_count,
+                    album.duration_ms / 1000,
+                    None,
+                    album.created_at,
+                )
+            })
+            .collect();
+        return ok(json!({
+            "artist": {
+                "id": crate::ytm::ARTIST_ID,
+                "name": crate::ytm::ARTIST_NAME,
+                "albumCount": album_list.len(),
+                "coverArt": crate::ytm::ARTIST_ID,
+                "album": album_list
+            }
+        }));
+    }
 
     let artist: Option<(String, String, i64)> =
         sqlx::query_as("SELECT artist_id, name, album_count FROM artists WHERE artist_id = ?")
@@ -682,6 +782,29 @@ async fn get_album_info(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+
+    // Информация о виртуальном альбоме YouTube Music.
+    if id.starts_with(crate::ytm::ALBUM_PREFIX) {
+        let Some(album) = crate::ytm::album_by_id(&db, &id).await else {
+            return fail(70, "Album not found");
+        };
+        return ok(json!({
+            "albumInfo": {
+                "notes": format!(
+                    "{} — {} трек(ов) из YouTube Music, поток разрешается вживую.",
+                    album.album, album.track_count
+                ),
+                "musicBrainzId": "",
+                "lastFmUrl": "",
+                "smallImageUrl": format!("/rest/getCoverArt.view?id={}&size=300", id),
+                "mediumImageUrl": format!("/rest/getCoverArt.view?id={}&size=600", id),
+                "largeImageUrl": format!("/rest/getCoverArt.view?id={}", id),
+                "genre": Value::Null,
+                "year": Value::Null
+            }
+        }));
+    }
+
     let album: Option<(String, Option<String>, Option<i64>, String)> = sqlx::query_as(
         "SELECT a.title, a.genre, a.year, ar.name FROM albums a
          JOIN artists ar ON ar.artist_id = a.artist_id WHERE a.album_id = ?",
@@ -814,6 +937,31 @@ async fn get_album(
     };
     let db = pool(&state).await;
 
+    // Виртуальный альбом YouTube Music из теневой БД.
+    if id.starts_with(crate::ytm::ALBUM_PREFIX) {
+        let Some(album) = crate::ytm::album_by_id(&db, &id).await else {
+            return fail(70, "Album not found");
+        };
+        let songs = crate::ytm::album_tracks(&db, &user.user_id, &album.artist, &album.album)
+            .await
+            .unwrap_or_default();
+        return ok(json!({
+            "album": {
+                "id": album.id,
+                "name": album.album,
+                "artist": album.artist,
+                "artistId": crate::ytm::ARTIST_ID,
+                "coverArt": album.id,
+                "songCount": album.track_count,
+                "duration": album.duration_ms / 1000,
+                "created": chrono::DateTime::from_timestamp(album.created_at, 0)
+                    .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                "playCount": 0,
+                "song": songs
+            }
+        }));
+    }
+
     let album: Option<(String, String, String, String, i64, i64, Option<i64>, i64)> =
         sqlx::query_as(
             "SELECT a.album_id, a.title, ar.name, a.artist_id, a.track_count, a.duration_ms, a.year, a.created_at
@@ -907,6 +1055,27 @@ async fn get_song(
     };
     let db = pool(&state).await;
 
+    // Трек YouTube Music: метаданные из теневой БД, при необходимости —
+    // живой запрос к InnerTube.
+    if let Some(video_id) = crate::ytm::video_id(&id) {
+        let (config, ytm) = {
+            let state = state.read().await;
+            (state.config.clone(), state.ytm.clone())
+        };
+        if !config.ytm_enabled {
+            return fail(70, "Song not found");
+        }
+        return match crate::ytm::ensure_meta(&ytm, &db, &user.user_id, video_id).await {
+            Ok(meta) => {
+                let starred = starred_ids(&db, &user.user_id, "track")
+                    .await
+                    .contains(&id);
+                ok(json!({ "song": ytm_song_json(&meta, starred) }))
+            }
+            Err(_) => fail(70, "Song not found"),
+        };
+    }
+
     let row: Option<(
         String,
         String,
@@ -977,6 +1146,55 @@ async fn get_music_directory(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+
+    // Виртуальный каталог YouTube Music: артист -> альбомы, альбом -> треки.
+    if id == crate::ytm::ARTIST_ID {
+        let albums = crate::ytm::albums(&db).await.unwrap_or_default();
+        let children: Vec<Value> = albums
+            .iter()
+            .map(|album| {
+                json!({
+                    "id": album.id,
+                    "parent": crate::ytm::ARTIST_ID,
+                    "isDir": true,
+                    "title": album.album,
+                    "album": album.album,
+                    "artist": album.artist,
+                    "track": null,
+                    "year": null,
+                    "duration": album.duration_ms / 1000,
+                    "coverArt": album.id,
+                    "albumCount": 1,
+                    "userRating": 0
+                })
+            })
+            .collect();
+        return ok(json!({
+            "directory": {
+                "id": crate::ytm::ARTIST_ID,
+                "parent": "1",
+                "name": crate::ytm::ARTIST_NAME,
+                "child": children
+            }
+        }));
+    }
+
+    if id.starts_with(crate::ytm::ALBUM_PREFIX) {
+        let Some(album) = crate::ytm::album_by_id(&db, &id).await else {
+            return fail(70, "Directory not found");
+        };
+        let tracks = crate::ytm::album_tracks(&db, &user.user_id, &album.artist, &album.album)
+            .await
+            .unwrap_or_default();
+        return ok(json!({
+            "directory": {
+                "id": album.id,
+                "parent": crate::ytm::ARTIST_ID,
+                "name": album.album,
+                "child": tracks
+            }
+        }));
+    }
 
     if id == "1" {
         let artists: Vec<(String, String, i64)> = sqlx::query_as(
@@ -1183,7 +1401,7 @@ async fn get_album_list(
         .await
         .unwrap_or_default();
 
-    let albums: Vec<Value> = rows
+    let mut albums: Vec<Value> = rows
         .into_iter()
         .map(
             |(album_id, title, artist, artist_id, count, duration_ms, year, created)| {
@@ -1200,6 +1418,31 @@ async fn get_album_list(
             },
         )
         .collect();
+
+    // Виртуальные альбомы YouTube Music дописываются на первую страницу
+    // списка, чтобы «весь YouTube Music» был виден и в каталоге альбомов.
+    // Фильтры по жанру/году к ним не применяются — в метаданных YouTube этих
+    // полей нет.
+    let config = state.read().await.config.clone();
+    if config.ytm_enabled
+        && offset == 0
+        && genre.is_none()
+        && from_year.is_none()
+        && to_year.is_none()
+    {
+        for album in crate::ytm::albums(&db).await.unwrap_or_default() {
+            albums.push(album_json(
+                &album.id,
+                &album.album,
+                &album.artist,
+                crate::ytm::ARTIST_ID,
+                album.track_count,
+                album.duration_ms / 1000,
+                None,
+                album.created_at,
+            ));
+        }
+    }
 
     ok(json!({ "albumList2": { "album": albums }, "albumList": { "album": albums } }))
 }
@@ -1246,7 +1489,7 @@ async fn get_random_songs(
     .await
     .unwrap_or_default();
 
-    let songs: Vec<Value> = rows
+    let mut songs: Vec<Value> = rows
         .into_iter()
         .map(
             |(
@@ -1289,7 +1532,105 @@ async fn get_random_songs(
         )
         .collect();
 
+    // Подмес треков YouTube Music (до трети выборки), дизлайки исключаются.
+    let config = state.read().await.config.clone();
+    if config.ytm_enabled {
+        let disliked: HashSet<String> = sqlx::query_scalar(
+            "SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track'",
+        )
+        .bind(&user.user_id)
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+        let ytm_size = (size / 3).max(3).min(size.saturating_sub(songs.len() as i64));
+        if ytm_size > 0 {
+            let ytm: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
+                "SELECT video_id, title, artist, album, duration_ms, created_at
+                 FROM ytm_tracks ORDER BY RANDOM() LIMIT ?",
+            )
+            .bind(ytm_size * 2)
+            .fetch_all(&db)
+            .await
+            .unwrap_or_default();
+
+            for (video_id, title, artist, album, duration_ms, created) in ytm {
+                let id = format!("{}{video_id}", crate::ytm::ID_PREFIX);
+                if disliked.contains(&id) || songs.len() >= size as usize {
+                    continue;
+                }
+                songs.push(crate::ytm::track_json(
+                    &video_id,
+                    &title,
+                    &artist,
+                    &album,
+                    duration_ms,
+                    star_map.contains(&id),
+                    created,
+                ));
+            }
+        }
+    }
+
     ok(json!({ "randomSongs": { "song": songs } }))
+}
+
+/// Похожие песни: для трека YouTube Music — радио InnerTube (`next`, очередь
+/// RDAMVM), для локального трека — прежнее поведение (случайные песни).
+async fn get_similar_songs(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let Some(id) = str_param(&params, "id") else {
+        return fail(10, "Required parameter id is missing");
+    };
+    let db = pool(&state).await;
+    let (config, ytm) = {
+        let state = state.read().await;
+        (state.config.clone(), state.ytm.clone())
+    };
+
+    if let Some(video_id) = crate::ytm::video_id(&id) {
+        if config.ytm_enabled {
+            let count = int_param(&params, "count", 25).clamp(1, 100) as usize;
+            let disliked: HashSet<String> = sqlx::query_scalar(
+                "SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track'",
+            )
+            .bind(&user.user_id)
+            .fetch_all(&db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+            match crate::ytm::radio(&ytm, &db, &user.user_id, video_id, count * 2).await {
+                Ok(tracks) => {
+                    let songs: Vec<Value> = tracks
+                        .into_iter()
+                        .filter(|track| !disliked.contains(track["id"].as_str().unwrap_or("")))
+                        .take(count)
+                        .collect();
+                    // Один обработчик на оба метода: getSimilarSongs (v1) и
+                    // getSimilarSongs2 ждут разные корневые элементы.
+                    return ok(json!({
+                        "similarSongs": { "song": songs },
+                        "similarSongs2": { "song": songs }
+                    }));
+                }
+                Err(error) => {
+                    tracing::warn!("YouTube Music radio failed for {video_id}: {error:#}");
+                    return fail(70, "Song not found");
+                }
+            }
+        }
+        return fail(70, "Song not found");
+    }
+
+    // Локальный трек: как раньше — случайная выборка.
+    get_random_songs(State(state), Extension(user), Query(params)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1459,6 +1800,14 @@ async fn get_cover_art(
             (state.db.clone(), state.ytm.clone())
         };
         return crate::ytm::serve_cover(&ytm, &db, &user.user_id, video_id).await;
+    }
+    // Виртуальный альбом YouTube Music: обложка любого его трека.
+    if id.starts_with(crate::ytm::ALBUM_PREFIX) {
+        let (db, ytm) = {
+            let state = state.read().await;
+            (state.db.clone(), state.ytm.clone())
+        };
+        return crate::ytm::serve_album_cover(&ytm, &db, &user.user_id, &id).await;
     }
     let db = pool(&state).await;
 
@@ -1703,6 +2052,20 @@ async fn get_playlists(
     .await
     .unwrap_or_default();
 
+    // Треки YouTube в плейлисте не имеют строки в `tracks`, поэтому их
+    // длительность добираем из теневой БД отдельным запросом.
+    let ytm_durations: HashMap<String, i64> = sqlx::query_as(
+        "SELECT pt.playlist_id, COALESCE(SUM(t.duration_ms), 0)
+         FROM playlist_tracks pt
+         JOIN ytm_tracks t ON 'ytm-' || t.video_id = pt.track_id
+         GROUP BY pt.playlist_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+
     let playlists: Vec<Value> = rows
         .into_iter()
         .map(
@@ -1714,7 +2077,7 @@ async fn get_playlists(
                     "comment": comment,
                     "public": true,
                     "songCount": count,
-                    "duration": duration_ms / 1000,
+                    "duration": (duration_ms + ytm_durations.get(&id).copied().unwrap_or(0)) / 1000,
                     "created": iso(created),
                     "changed": iso(changed),
                     "coverArt": id
@@ -1752,32 +2115,10 @@ async fn get_playlist(
         return fail(50, "Playlist belongs to another user");
     }
 
-    let rows: Vec<(
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        String,
-        String,
-        i64,
-        String,
-        String,
-        String,
-        Option<i64>,
-        Option<i64>,
-        String,
-    )> = sqlx::query_as(
-        "SELECT t.track_id, t.title, COALESCE(t.track_number,0), t.duration_ms, t.file_size,
-                    t.bitrate, t.sample_rate, t.suffix, t.content_type, t.created_at,
-                    a.album_id, a.title, ar.name, a.year, a.created_at, ar.artist_id
-             FROM playlist_tracks pt
-             JOIN tracks t ON t.track_id = pt.track_id
-             JOIN albums a ON a.album_id = t.album_id
-             JOIN artists ar ON ar.artist_id = t.artist_id
-             WHERE pt.playlist_id = ? ORDER BY pt.position",
+    // Плоский список позиций: одна запись может быть локальным треком или
+    // треком YouTube Music — оба рендерим в общей очереди плейлиста.
+    let ids: Vec<(String,)> = sqlx::query_as(
+        "SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position",
     )
     .bind(&playlist_id)
     .fetch_all(&db)
@@ -1785,49 +2126,85 @@ async fn get_playlist(
     .unwrap_or_default();
 
     let star_map = starred_ids(&db, &user.user_id, "track").await;
-    let duration: i64 = rows.iter().map(|row| row.3).sum::<i64>() / 1000;
-    let entries: Vec<Value> = rows
-        .into_iter()
-        .map(
-            |(
-                track_id,
-                title,
-                track,
-                duration,
-                size,
-                bitrate,
-                _sample,
-                suffix,
-                ctype,
-                t_created,
-                album_id,
-                album_title,
-                artist,
-                year,
-                _ac,
-                artist_id,
-            )| {
-                song_json(
-                    &track_id,
-                    &title,
-                    &album_title,
-                    &album_id,
-                    &artist,
-                    &artist_id,
-                    Some(track),
-                    year,
-                    duration / 1000,
-                    bitrate,
-                    size,
-                    &suffix,
-                    &ctype,
-                    "",
-                    t_created,
-                    star_map.contains(&track_id),
-                )
-            },
+    let mut entries: Vec<Value> = Vec::with_capacity(ids.len());
+    let mut duration: i64 = 0;
+
+    for (track_id,) in &ids {
+        if let Some(video_id) = crate::ytm::video_id(track_id) {
+            if let Some(meta) = crate::ytm::track_meta(&db, video_id).await {
+                duration += meta.duration_ms;
+                entries.push(ytm_song_json(&meta, star_map.contains(track_id)));
+            }
+            continue;
+        }
+        let row: Option<(
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+            String,
+        )> = sqlx::query_as(
+            "SELECT t.track_id, t.title, COALESCE(t.track_number,0), t.duration_ms, t.file_size,
+                        t.bitrate, t.sample_rate, t.suffix, t.content_type, t.created_at,
+                        a.album_id, a.title, ar.name, a.year, a.created_at, ar.artist_id
+                 FROM tracks t JOIN albums a ON a.album_id = t.album_id
+                 JOIN artists ar ON ar.artist_id = t.artist_id WHERE t.track_id = ?",
         )
-        .collect();
+        .bind(track_id)
+        .fetch_optional(&db)
+        .await
+        .unwrap_or(None);
+        if let Some((
+            track_id,
+            title,
+            track,
+            track_duration,
+            size,
+            bitrate,
+            _sample,
+            suffix,
+            ctype,
+            t_created,
+            album_id,
+            album_title,
+            artist,
+            year,
+            _ac,
+            artist_id,
+        )) = row
+        {
+            duration += track_duration;
+            entries.push(song_json(
+                &track_id,
+                &title,
+                &album_title,
+                &album_id,
+                &artist,
+                &artist_id,
+                Some(track),
+                year,
+                track_duration / 1000,
+                bitrate,
+                size,
+                &suffix,
+                &ctype,
+                "",
+                t_created,
+                star_map.contains(&track_id),
+            ));
+        }
+    }
 
     ok(json!({
         "playlist": {
@@ -1837,7 +2214,7 @@ async fn get_playlist(
             "comment": comment,
             "public": true,
             "songCount": entries.len(),
-            "duration": duration,
+            "duration": duration / 1000,
             "created": iso(created),
             "changed": iso(changed),
             "coverArt": playlist_id,
@@ -1930,6 +2307,10 @@ async fn create_playlist(
         .ok();
     }
 
+    // Треки YouTube прогреваем в теневой БД в фоне, чтобы стрим потом не
+    // тормозил на живом запросе метаданных.
+    warm_ytm_playlist(&state, &db, &user.user_id, &ids).await;
+
     ok(json!({ "playlist": { "id": playlist_id, "name": name } }))
 }
 
@@ -1992,6 +2373,9 @@ async fn update_playlist(
         .ok();
         position += 1;
     }
+
+    // Треки YouTube прогреваем в теневой БД в фоне.
+    warm_ytm_playlist(&state, &db, &user.user_id, &add_ids).await;
 
     for index in remove_indexes {
         // `songIndexToRemove` is the ordinal in the playlist, not the stored
@@ -2205,6 +2589,46 @@ async fn set_rating(
     ok(json!({}))
 }
 
+/// Прогрев теневой БД для треков YouTube, добавленных в плейлист: если
+/// метаданных ещё нет, они достаются вживую в фоне — стрим потом не ждёт.
+async fn warm_ytm_playlist(
+    state: &Arc<RwLock<AppState>>,
+    db: &sqlx::SqlitePool,
+    user_id: &str,
+    ids: &[String],
+) {
+    let pending: Vec<String> = ids
+        .iter()
+        .filter(|id| crate::ytm::video_id(id).is_some())
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let (config, ytm) = {
+        let state = state.read().await;
+        (state.config.clone(), state.ytm.clone())
+    };
+    if !config.ytm_enabled {
+        return;
+    }
+    let user_id = user_id.to_string();
+    let db = db.clone();
+    tokio::spawn(async move {
+        for id in pending {
+            let Some(video_id) = crate::ytm::video_id(&id) else {
+                continue;
+            };
+            if crate::ytm::track_meta(&db, video_id).await.is_some() {
+                continue;
+            }
+            if let Err(error) = crate::ytm::ensure_meta(&ytm, &db, &user_id, video_id).await {
+                tracing::debug!("YTM playlist warmup skipped {}: {error:#}", id);
+            }
+        }
+    });
+}
+
 async fn scrobble(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
@@ -2257,6 +2681,13 @@ async fn get_starred(
 
     let mut songs = Vec::new();
     for id in &song_ids {
+        // Звёзды YouTube-треков: метаданные из теневой БД.
+        if let Some(video_id) = crate::ytm::video_id(id) {
+            if let Some(meta) = crate::ytm::track_meta(&db, video_id).await {
+                songs.push(ytm_song_json(&meta, true));
+            }
+            continue;
+        }
         let row: Option<(
             String,
             String,
