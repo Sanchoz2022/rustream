@@ -11,6 +11,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::json;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -23,6 +24,7 @@ mod auth;
 mod config;
 mod db;
 mod invites;
+mod lb;
 mod live;
 mod lyrics;
 mod scanner;
@@ -38,6 +40,9 @@ pub struct AppState {
     pub db: sqlx::SqlitePool,
     pub config: Config,
     pub ytm: Arc<ytm::YtmState>,
+    /// Пользователи, чьи подборки ListenBrainz сейчас обновляются:
+    /// getPlaylists и воркер не должны штурмить LB одной и той же задачей.
+    pub lb_refreshing: Arc<tokio::sync::Mutex<HashSet<String>>>,
 }
 
 #[tokio::main]
@@ -86,6 +91,7 @@ async fn main() -> Result<()> {
         db: db.clone(),
         config: config.clone(),
         ytm: Arc::new(ytm),
+        lb_refreshing: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
     }));
 
     // Start the periodic scanner and the filesystem watcher in background.
@@ -100,6 +106,16 @@ async fn main() -> Result<()> {
         if let Err(error) = scanner::run_watcher(watcher_state).await {
             tracing::error!("Watcher error: {error}");
         }
+    });
+    // Очередь скробблов ListenBrainz: доставка истории с ретраями.
+    let sync_state = state.clone();
+    tokio::spawn(async move {
+        lb::run_sync_worker(sync_state).await;
+    });
+    // Рекомендации ListenBrainz: плейлисты createdfor и lb-radio.
+    let recs_state = state.clone();
+    tokio::spawn(async move {
+        lb::run_recs_worker(recs_state).await;
     });
 
     let protected = api::protected_routes()

@@ -31,6 +31,33 @@ pub struct Config {
     /// `http://host:3128`), used by both InnerTube requests and yt-dlp.
     #[serde(default)]
     pub ytm_proxy: Option<String>,
+    /// ListenBrainz API base URL. Only worth overriding for self-hosted
+    /// MirrorBrainz-style deployments or tests.
+    #[serde(default = "default_lb_url")]
+    pub listenbrainz_url: String,
+    /// Общий сервисный токен сервера. Нужен, чтобы включать lb-radio подборки
+    /// (смесь «по вашему вкусу») для пользователей без своего аккаунта
+    /// ListenBrainz. Персональные токены задаются в профиле каждого юзера.
+    #[serde(default)]
+    pub listenbrainz_service_token: Option<String>,
+    /// Как часто (в часах) сервер обновляет рекомендательные плейлисты.
+    #[serde(default = "default_recs_refresh_hours")]
+    pub recs_refresh_hours: u64,
+    /// Период опроса очереди скробблов воркером ListenBrainz (секунды).
+    #[serde(default = "default_scrobble_sync_secs")]
+    pub scrobble_sync_secs: u64,
+}
+
+fn default_lb_url() -> String {
+    "https://api.listenbrainz.org".to_string()
+}
+
+fn default_recs_refresh_hours() -> u64 {
+    6
+}
+
+fn default_scrobble_sync_secs() -> u64 {
+    45
 }
 
 fn default_true() -> bool {
@@ -73,6 +100,10 @@ impl Default for Config {
             ytm_cache_dir: default_ytm_cache_dir(),
             ytm_cache_max_mb: default_ytm_cache_max_mb(),
             ytm_proxy: None,
+            listenbrainz_url: default_lb_url(),
+            listenbrainz_service_token: None,
+            recs_refresh_hours: default_recs_refresh_hours(),
+            scrobble_sync_secs: default_scrobble_sync_secs(),
         }
     }
 }
@@ -109,6 +140,9 @@ pub fn load() -> Result<Config> {
     }
     if let Ok(value) = std::env::var("RUSTREAM_YTM_PROXY") {
         config.ytm_proxy = Some(value).filter(|value| !value.trim().is_empty());
+    }
+    if let Ok(value) = std::env::var("RUSTREAM_LISTENBRAINZ_TOKEN") {
+        config.listenbrainz_service_token = Some(value).filter(|value| !value.trim().is_empty());
     }
     Ok(config)
 }

@@ -49,6 +49,7 @@ pub struct UserRow {
     pub lastfm_session_key: Option<String>,
     pub lastfm_token: Option<String>,
     pub listenbrainz_token: Option<String>,
+    pub lb_username: Option<String>,
     pub theme: Option<String>,
     pub scrobble_enabled: i64,
     pub scrobble_ytm: i64,
@@ -271,8 +272,8 @@ async fn insert_user(
 pub async fn get_user_by_username(pool: &SqlitePool, username: &str) -> Result<Option<UserRow>> {
     Ok(sqlx::query_as::<_, UserRow>(
         "SELECT user_id, username, password_hash, password_enc, display_name, is_admin,
-                api_key, lastfm_username, lastfm_session_key, lastfm_token, listenbrainz_token, theme,
-                scrobble_enabled, scrobble_ytm
+                api_key, lastfm_username, lastfm_session_key, lastfm_token, listenbrainz_token,
+                lb_username, theme, scrobble_enabled, scrobble_ytm
          FROM users WHERE username = ? COLLATE NOCASE",
     )
     .bind(username.trim())
@@ -283,8 +284,8 @@ pub async fn get_user_by_username(pool: &SqlitePool, username: &str) -> Result<O
 pub async fn get_user_by_id(pool: &SqlitePool, user_id: &str) -> Result<Option<UserRow>> {
     Ok(sqlx::query_as::<_, UserRow>(
         "SELECT user_id, username, password_hash, password_enc, display_name, is_admin,
-                api_key, lastfm_username, lastfm_session_key, lastfm_token, listenbrainz_token, theme,
-                scrobble_enabled, scrobble_ytm
+                api_key, lastfm_username, lastfm_session_key, lastfm_token, listenbrainz_token,
+                lb_username, theme, scrobble_enabled, scrobble_ytm
          FROM users WHERE user_id = ?",
     )
     .bind(user_id)
@@ -427,6 +428,31 @@ pub async fn set_scrobbling_prefs(
 pub async fn set_lastfm_token(pool: &SqlitePool, user_id: &str, token: &str) -> Result<()> {
     sqlx::query("UPDATE users SET lastfm_token = ? WHERE user_id = ?")
         .bind(token)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Сохранить токен ListenBrainz вместе с ником, который сервер узнал через
+/// /1/validate-token. Ник нужен для плейлистов createdfor и lb-radio промпта.
+pub async fn set_listenbrainz(
+    pool: &SqlitePool,
+    user_id: &str,
+    token: &str,
+    username: Option<&str>,
+) -> Result<()> {
+    sqlx::query("UPDATE users SET listenbrainz_token = ?, lb_username = ? WHERE user_id = ?")
+        .bind(token)
+        .bind(username.map(str::trim).filter(|name| !name.is_empty()))
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn clear_listenbrainz(pool: &SqlitePool, user_id: &str) -> Result<()> {
+    sqlx::query("UPDATE users SET listenbrainz_token = NULL, lb_username = NULL WHERE user_id = ?")
         .bind(user_id)
         .execute(pool)
         .await?;

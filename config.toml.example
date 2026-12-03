@@ -40,3 +40,11 @@ ytm_cache_max_mb = 1024
 # Без ключей можно вставить session key вручную в настройках пользователя.
 # lastfm_api_key = "..."
 # lastfm_api_secret = "..."
+
+# ListenBrainz (необязательно). Персональные токены каждый пользователь
+# сохраняет в профиле (Аккаунт → Скробблинг); сервисный токен нужен только
+# для lb-radio подборок пользователей без своего аккаунта LB.
+# listenbrainz_url = "https://api.listenbrainz.org"
+# listenbrainz_service_token = ""
+# recs_refresh_hours = 6
+# scrobble_sync_secs = 45
