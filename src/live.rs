@@ -186,10 +186,8 @@ pub async fn live_queue(db: &SqlitePool, user_id: &str, count: i64) -> Result<Ve
     // YouTube Music: tracks the profile already knows, mixed in at up to a
     // third of the stream so Live is not limited to what is stored locally.
     let mut ytm_scored: Vec<(f64, Value)> = Vec::new();
-    for (index, (video_id, title, artist, album, duration_ms)) in ytm_candidates(db, 200)
-        .await
-        .into_iter()
-        .enumerate()
+    for (index, (video_id, title, artist, album, duration_ms)) in
+        ytm_candidates(db, 200).await.into_iter().enumerate()
     {
         let id = format!("{}{video_id}", crate::ytm::ID_PREFIX);
         if disliked.contains(&id) {

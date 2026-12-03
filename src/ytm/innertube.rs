@@ -215,7 +215,9 @@ fn parse_songs(data: &Value, limit: usize) -> Vec<Song> {
 /// `player` -> `videoDetails`. Длительность приходит строкой секунд, альбом
 /// не приходит вовсе — его знает только поиск, поэтому остаётся пустым.
 fn parse_song_meta(data: &Value, video_id: &str) -> Result<Song> {
-    let status = data.pointer("/playabilityStatus/status").and_then(Value::as_str);
+    let status = data
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str);
     if status.is_some_and(|status| status != "OK") {
         let reason = data
             .pointer("/playabilityStatus/reason")
@@ -679,7 +681,10 @@ mod tests {
         assert_eq!(song.artist, "PSY");
         assert_eq!(song.duration_secs, 253);
         assert_eq!(song.album, "");
-        assert_eq!(song.thumbnail, "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg");
+        assert_eq!(
+            song.thumbnail,
+            "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg"
+        );
     }
 
     #[test]

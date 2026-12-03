@@ -1067,9 +1067,7 @@ async fn get_song(
         }
         return match crate::ytm::ensure_meta(&ytm, &db, &user.user_id, video_id).await {
             Ok(meta) => {
-                let starred = starred_ids(&db, &user.user_id, "track")
-                    .await
-                    .contains(&id);
+                let starred = starred_ids(&db, &user.user_id, "track").await.contains(&id);
                 ok(json!({ "song": ytm_song_json(&meta, starred) }))
             }
             Err(_) => fail(70, "Song not found"),
@@ -1545,7 +1543,9 @@ async fn get_random_songs(
         .into_iter()
         .collect();
 
-        let ytm_size = (size / 3).max(3).min(size.saturating_sub(songs.len() as i64));
+        let ytm_size = (size / 3)
+            .max(3)
+            .min(size.saturating_sub(songs.len() as i64));
         if ytm_size > 0 {
             let ytm: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
                 "SELECT video_id, title, artist, album, duration_ms, created_at

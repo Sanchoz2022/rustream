@@ -172,7 +172,10 @@ pub async fn api_radio(
         return fail(StatusCode::BAD_REQUEST, "videoId is required");
     };
     let Some(video_id) = ytm::video_id(id) else {
-        return fail(StatusCode::BAD_REQUEST, "videoId is not a YouTube Music track");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "videoId is not a YouTube Music track",
+        );
     };
     let limit = params
         .get("limit")
