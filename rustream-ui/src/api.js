@@ -229,6 +229,10 @@ export function saveScrobbling({ lastfmUsername, lastfmSessionKey, listenbrainzT
   });
 }
 
+export function disconnectListenBrainz() {
+  return jsonFetch('/api/me/listenbrainz', { method: 'DELETE' });
+}
+
 export async function getMeStats() {
   return jsonFetch('/api/me/stats');
 }

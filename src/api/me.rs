@@ -25,6 +25,7 @@ pub async fn payload(state: &Arc<RwLock<AppState>>, user: &AuthUser) -> Json<Val
     let lastfm_username = row.as_ref().and_then(|r| r.lastfm_username.clone());
     let lastfm_connected = row.as_ref().is_some_and(|r| r.lastfm_session_key.is_some());
     let listenbrainz_connected = row.as_ref().is_some_and(|r| r.listenbrainz_token.is_some());
+    let listenbrainz_username = row.as_ref().and_then(|r| r.lb_username.clone());
     let api_key = row.as_ref().and_then(|r| r.api_key.clone());
     let theme = row.as_ref().and_then(|r| r.theme.clone());
     let scrobble_enabled = row.as_ref().is_none_or(|r| r.scrobble_enabled != 0);
@@ -41,6 +42,7 @@ pub async fn payload(state: &Arc<RwLock<AppState>>, user: &AuthUser) -> Json<Val
             "lastfmUsername": lastfm_username,
             "lastfmConnected": lastfm_connected,
             "listenbrainzConnected": listenbrainz_connected,
+            "listenbrainzUsername": listenbrainz_username,
             "scrobbleEnabled": scrobble_enabled,
             "scrobbleYtm": scrobble_ytm,
             "subsonicApiKey": api_key,
@@ -242,6 +244,39 @@ pub async fn api_update_scrobbling(
     Json(request): Json<ScrobblingRequest>,
 ) -> Response {
     let db = super::db(&state).await;
+
+    // Токен ListenBrainz проверяем сразу через /1/validate-token: так пользователь
+    // узнаёт об опечатке при сохранении, а сервер заодно запоминает ник (он
+    // нужен для плейлистов createdfor и промптов lb-radio).
+    if let Some(token) = request
+        .listenbrainz_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let (_, config) = super::db_and_config(&state).await;
+        match crate::lb::LbClient::new(&config.listenbrainz_url) {
+            Ok(client) => match client.validate_token(token).await {
+                Ok(Some(username)) => {
+                    if let Err(error) =
+                        auth::set_listenbrainz(&db, &user.user_id, token, Some(&username)).await
+                    {
+                        return fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+                    }
+                }
+                _ => {
+                    return fail(
+                        StatusCode::BAD_REQUEST,
+                        "ListenBrainz отклонил токен: проверьте его в настройках listenbrainz.org",
+                    );
+                }
+            },
+            Err(error) => {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+        }
+    }
+
     match auth::set_scrobbling(
         &db,
         &user.user_id,
@@ -264,6 +299,19 @@ pub async fn api_update_scrobbling(
             }
             Json(json!({ "status": "ok" })).into_response()
         }
+        Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+/// Отключить ListenBrainz: токен и ник стираются, несинхронизированные
+/// скробблы остаются в очереди до повторного подключения.
+pub async fn api_disconnect_listenbrainz(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    let db = super::db(&state).await;
+    match auth::clear_listenbrainz(&db, &user.user_id).await {
+        Ok(()) => Json(json!({ "status": "ok" })).into_response(),
         Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }

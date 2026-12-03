@@ -67,6 +67,10 @@ pub fn protected_routes() -> Router<Arc<RwLock<AppState>>> {
         .route("/api/me/password", post(me::api_change_password))
         .route("/api/me/scrobbling", put(me::api_update_scrobbling))
         .route(
+            "/api/me/listenbrainz",
+            delete(me::api_disconnect_listenbrainz),
+        )
+        .route(
             "/api/me/ratings",
             get(me::api_get_ratings).put(me::api_set_rating),
         )

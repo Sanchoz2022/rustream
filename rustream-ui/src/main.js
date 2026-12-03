@@ -2370,7 +2370,7 @@ function settingsBody(users) {
         </div>
         <div class="settings-sub">
           <h5>ListenBrainz — проще всего</h5>
-          <p class="muted small">Бесплатно, без модерации и ключей приложения: нужен только личный токен.</p>
+          <p class="muted small">Бесплатно, без модерации и ключей приложения: нужен только личный токен. Скробблы клиенты шлют серверу (стандартный /rest/scrobble), а сервер доставляет их в ListenBrainz с ретраями — в самом клиенте прямую отправку в LB надо выключить, иначе будут дубли.</p>
           <ol class="steps">
             <li>Откройте <a class="inline-link" href="https://listenbrainz.org/settings/" target="_blank" rel="noreferrer">listenbrainz.org/settings</a> и войдите.</li>
             <li>Скопируйте «User token».</li>
@@ -2379,7 +2379,15 @@ function settingsBody(users) {
           <label class="field"><span>ListenBrainz token</span>
             <input class="input" id="settings-listenbrainz" name="listenbrainz-token" autocomplete="off" spellcheck="false" data-lpignore="true" placeholder="токен из listenbrainz.org/settings" />
           </label>
-          <button class="btn primary" data-settings-action="save-scrobbling" data-scope="listenbrainz">${icon('check')} Сохранить токен</button>
+          <div class="settings-status">
+            <span class="status-dot ${settings.listenbrainzConnected ? 'on' : ''}"></span>
+            ListenBrainz: ${settings.listenbrainzConnected ? `подключён${settings.listenbrainzUsername ? ` как ${esc(settings.listenbrainzUsername)}` : ''}` : 'не подключён'}
+          </div>
+          <p class="muted small">После подключения в «Плейлистах» появятся подборки ListenBrainz (Daily Jams, Weekly Jams, Weekly Exploration, «Непрослушанный микс»), которые сервер обновляет сам.</p>
+          <div class="settings-inline">
+            <button class="btn primary" data-settings-action="save-scrobbling" data-scope="listenbrainz">${icon('check')} Сохранить токен</button>
+            <button class="btn ghost" data-settings-action="lb-disconnect" ${settings.listenbrainzConnected ? '' : 'disabled'}>Отключить</button>
+          </div>
         </div>
 
         <div class="settings-sub">
@@ -2657,6 +2665,20 @@ async function openSettings() {
             toast(scope === 'listenbrainz' ? 'Токен ListenBrainz сохранён' : 'Last.fm сохранён');
             const me = await api.getMe();
             state.meSettings = me.settings;
+          } catch (error) {
+            toast(error.message, 'error');
+          }
+          return;
+        }
+        if (action === 'lb-disconnect') {
+          if (!confirm('Отключить ListenBrainz? Несинхронизированные скробблы останутся в очереди сервера.')) return;
+          try {
+            await api.disconnectListenBrainz();
+            toast('ListenBrainz отключён');
+            const me = await api.getMe();
+            state.meSettings = me.settings;
+            closeModal();
+            openSettings();
           } catch (error) {
             toast(error.message, 'error');
           }
