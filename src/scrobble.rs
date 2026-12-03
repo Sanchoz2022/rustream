@@ -1,12 +1,16 @@
 use anyhow::{anyhow, Result};
 use md5::{Digest, Md5};
 use serde::Deserialize;
-use serde_json::json;
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::Config;
+
+/// Окно дедупликации скробблов: повторная отправка того же трека тем же
+/// пользователем в пределах ±60 секунд игнорируется (оффлайн-кэш Tempus и
+/// других клиентов может переотправлять историю при переподключении).
+pub const DEDUP_WINDOW_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct TrackInfo {
@@ -29,7 +33,6 @@ struct PlayRow {
 #[derive(Debug, sqlx::FromRow)]
 struct ScrobbleSettings {
     lastfm_session_key: Option<String>,
-    listenbrainz_token: Option<String>,
     #[allow(dead_code)]
     lastfm_username: Option<String>,
     scrobble_enabled: i64,
@@ -68,6 +71,133 @@ pub async fn track_info(db: &SqlitePool, _user_id: &str, track_id: &str) -> Opti
         album: meta.album,
         duration_ms: meta.duration_ms,
     })
+}
+
+/// То же, но с live-fallback: для трека YouTube, которого нет в теневой БД,
+/// метаданные достаются вживую через InnerTube. Нужно /rest/scrobble, чтобы
+/// скробблинг не ломался на «холодных» треках.
+pub async fn track_info_resolved(
+    ytm: &crate::ytm::YtmState,
+    db: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+) -> Option<TrackInfo> {
+    if let Some(info) = track_info(db, user_id, track_id).await {
+        return Some(info);
+    }
+    let video_id = crate::ytm::video_id(track_id)?;
+    let meta = crate::ytm::ensure_meta(ytm, db, user_id, video_id)
+        .await
+        .ok()?;
+    Some(TrackInfo {
+        title: meta.title,
+        artist: meta.artist,
+        album: meta.album,
+        duration_ms: meta.duration_ms,
+    })
+}
+
+/// Параметр `time` из /rest/scrobble в unix-секундах. По спецификации он в
+/// миллисекундах, но некоторые клиенты шлют секунды; мусор и время из будущего
+/// заменяем на «сейчас» (скосы часов не должны уводить историю вперёд).
+pub fn normalize_played_at(raw_time: i64, now: i64) -> i64 {
+    let seconds = if raw_time > 100_000_000_000 {
+        raw_time / 1000
+    } else if raw_time > 1_000_000_000 {
+        raw_time
+    } else {
+        now
+    };
+    seconds.min(now + 300)
+}
+
+/// submission=true: дедуп ±60с и запись в очередь ListenBrainz. Возвращает
+/// true, если запись легла в очередь (false — дубликат или скробблинг
+/// запрещён настройками пользователя).
+pub async fn queue_submission(
+    db: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    info: &TrackInfo,
+    played_at: i64,
+    mbid: Option<&str>,
+) -> Result<bool> {
+    let window: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM scrobbles
+         WHERE user_id = ? AND track_id = ?
+           AND played_at BETWEEN ? - ? AND ? + ?",
+    )
+    .bind(user_id)
+    .bind(track_id)
+    .bind(played_at)
+    .bind(DEDUP_WINDOW_SECS)
+    .bind(played_at)
+    .bind(DEDUP_WINDOW_SECS)
+    .fetch_optional(db)
+    .await?;
+    if window.is_some() {
+        return Ok(false);
+    }
+
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO scrobbles (user_id, track_id, artist, title, album, mbid, played_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(track_id)
+    .bind(&info.artist)
+    .bind(&info.title)
+    .bind(&info.album)
+    .bind(mbid)
+    .bind(played_at)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// submission=false (Now Playing): в историю не пишем — клиентский предзагруз
+/// буфера не должен засорять статистику. Если у пользователя подключён
+/// ListenBrainz и скробблинг включён, асинхронно отправляем playing_now.
+pub async fn now_playing(db: &SqlitePool, config: &Config, user_id: &str, info: &TrackInfo) {
+    let Some(token) = lb_token_if_allowed(db, user_id, "").await else {
+        return;
+    };
+    let listen = crate::lb::LbListen {
+        artist: info.artist.clone(),
+        title: info.title.clone(),
+        album: info.album.clone(),
+        mbid: None,
+        duration_ms: info.duration_ms,
+        listened_at: 0,
+    };
+    let url = config.listenbrainz_url.clone();
+    tokio::spawn(async move {
+        match crate::lb::LbClient::new(&url) {
+            Ok(client) => {
+                if let Err(error) = client.playing_now(&token, &listen).await {
+                    tracing::debug!("ListenBrainz playing_now: {error}");
+                }
+            }
+            Err(error) => tracing::debug!("ListenBrainz client: {error:#}"),
+        }
+    });
+}
+
+/// Токен ListenBrainz пользователя, если скробблинг включён. `track_id`
+/// нужен для переключателя «не скробблить YouTube».
+async fn lb_token_if_allowed(db: &SqlitePool, user_id: &str, track_id: &str) -> Option<String> {
+    let (token, enabled, ytm) = sqlx::query_as::<_, (Option<String>, i64, i64)>(
+        "SELECT listenbrainz_token, scrobble_enabled, scrobble_ytm FROM users WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    if !scrobbling_allowed(enabled != 0, ytm != 0, track_id) {
+        return None;
+    }
+    token.filter(|token| !token.is_empty())
 }
 
 pub async fn record_start(
@@ -146,7 +276,7 @@ pub async fn update_play(
     };
 
     let row: Option<ScrobbleSettings> = sqlx::query_as(
-        "SELECT lastfm_session_key, listenbrainz_token, lastfm_username, scrobble_enabled, scrobble_ytm \
+        "SELECT lastfm_session_key, lastfm_username, scrobble_enabled, scrobble_ytm \
          FROM users WHERE user_id = ?",
     )
     .bind(user_id)
@@ -161,24 +291,16 @@ pub async fn update_play(
         ) {
             return Ok(());
         }
+        // ListenBrainz отправляется только через очередь scrobbles
+        // (воркер crate::lb::run_sync_worker): с ретраями и без дублей.
         let lastfm_key = settings.lastfm_session_key;
-        let listenbrainz_token = settings.listenbrainz_token;
         let config = config.clone();
         let started_at = play.started_at;
         let track = track.clone();
         if let Some(key) = lastfm_key {
-            let config = config.clone();
-            let track = track.clone();
             tokio::spawn(async move {
                 if let Err(error) = scrobble_lastfm(&config, &key, &track, started_at).await {
                     tracing::warn!("Last.fm scrobble failed: {}", error);
-                }
-            });
-        }
-        if let Some(token) = listenbrainz_token {
-            tokio::spawn(async move {
-                if let Err(error) = scrobble_listenbrainz(&token, &track, started_at).await {
-                    tracing::warn!("ListenBrainz scrobble failed: {}", error);
                 }
             });
         }
@@ -238,35 +360,6 @@ async fn scrobble_lastfm(
     let response = http_client()?
         .post("https://ws.audioscrobbler.com/2.0/")
         .form(&params)
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Err(anyhow!("HTTP {}", response.status()));
-    }
-    Ok(())
-}
-
-async fn scrobble_listenbrainz(token: &str, track: &TrackInfo, played_at: i64) -> Result<()> {
-    let body = json!({
-        "listen_type": "single",
-        "payload": [{
-            "listened_at": played_at,
-            "track_metadata": {
-                "artist_name": track.artist,
-                "track_name": track.title,
-                "release_name": track.album,
-                "additional_info": {
-                    "duration_ms": track.duration_ms,
-                    "submission_client": "rustream"
-                }
-            }
-        }]
-    });
-
-    let response = http_client()?
-        .post("https://api.listenbrainz.org/1/submit-listens")
-        .bearer_auth(token)
-        .json(&body)
         .send()
         .await?;
     if !response.status().is_success() {
@@ -384,7 +477,7 @@ pub fn scrobbling_allowed(enabled: bool, ytm_enabled: bool, track_id: &str) -> b
 
 #[cfg(test)]
 mod tests {
-    use super::scrobbling_allowed;
+    use super::*;
 
     #[test]
     fn scrobbling_respects_per_user_options() {
@@ -394,5 +487,58 @@ mod tests {
         assert!(!scrobbling_allowed(true, false, "ytm-9RfVp-GhKfs"));
         assert!(!scrobbling_allowed(false, true, "track-1"));
         assert!(!scrobbling_allowed(false, true, "ytm-9RfVp-GhKfs"));
+    }
+
+    #[test]
+    fn normalize_accepts_milliseconds_seconds_and_garbage() {
+        let now: i64 = 1_764_800_000; // 2025-12-04
+                                      // Миллисекунды по спецификации Subsonic.
+        assert_eq!(normalize_played_at(1_764_800_000_123, now), now);
+        assert_eq!(normalize_played_at(1_764_800_200_000, now), now + 200);
+        // Секунды — как их шлёт часть клиентов.
+        assert_eq!(normalize_played_at(1_764_800_200, now), now + 200);
+        // Мусор (0, относительное время) — «сейчас».
+        assert_eq!(normalize_played_at(0, now), now);
+        assert_eq!(normalize_played_at(42, now), now);
+        // Часы клиента убежали вперёд — не уводим историю в будущее.
+        assert_eq!(normalize_played_at(1_764_800_500_000, now), now + 300);
+    }
+
+    #[tokio::test]
+    async fn queue_dedupes_within_sixty_seconds() {
+        let pool = crate::db::test_pool().await;
+        let info = TrackInfo {
+            title: "Diamond Veins".into(),
+            artist: "French 79".into(),
+            album: "Olympic".into(),
+            duration_ms: 240_000,
+        };
+
+        assert!(queue_submission(&pool, "u1", "ytm-abc", &info, 1_000, None)
+            .await
+            .unwrap());
+        // Тот же трек в пределах ±60 секунд — дубликат.
+        assert!(
+            !queue_submission(&pool, "u1", "ytm-abc", &info, 1_030, None)
+                .await
+                .unwrap()
+        );
+        assert!(!queue_submission(&pool, "u1", "ytm-abc", &info, 950, None)
+            .await
+            .unwrap());
+        // Другой пользователь в том же окне — отдельный скроббл.
+        assert!(queue_submission(&pool, "u2", "ytm-abc", &info, 1_000, None)
+            .await
+            .unwrap());
+        // Тот же пользователь, но за окном — тоже отдельный.
+        assert!(queue_submission(&pool, "u1", "ytm-abc", &info, 1_500, None)
+            .await
+            .unwrap());
+
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
     }
 }

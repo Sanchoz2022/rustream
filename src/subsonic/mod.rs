@@ -2629,45 +2629,134 @@ async fn warm_ytm_playlist(
     });
 }
 
+/// Скробблинг целиком на стороне сервера: клиенты шлют стандартный
+/// OpenSubsonic /rest/scrobble, а сервер сам разводит данные по пользователям.
+///
+/// - submission=false (Now Playing): в БД истории не пишем (клиенты
+///   предзагружают следующий трек в буфер и это забило бы статистику);
+///   при подключённом ListenBrainz асинхронно уходит playing_now.
+/// - submission=true (факт прослушивания): дедуп ±60 секунд, запись в
+///   локальную очередь `scrobbles`, которую воркер доставляет в ListenBrainz
+///   от имени конкретного пользователя (ретраи, 429-бэкофф, история не
+///   теряется). Last.fm, как и раньше, уходит напрямую.
 async fn scrobble(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
-    Query(params): Query<HashMap<String, String>>,
+    RawQuery(raw): RawQuery,
 ) -> Json<Value> {
-    let Some(id) = str_param(&params, "id") else {
+    let params = parse_raw_params(raw.as_deref());
+    // Спецификация допускает несколько id (и столько же time) в одном запросе.
+    let ids: Vec<String> = params
+        .iter()
+        .filter(|(key, _)| key == "id")
+        .map(|(_, value)| value.clone())
+        .collect();
+    if ids.is_empty() {
         return fail(10, "Required parameter id is missing");
-    };
-    let time_ms = params
-        .get("time")
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(0);
+    }
+    let times: Vec<i64> = params
+        .iter()
+        .filter(|(key, _)| key == "time")
+        .filter_map(|(_, value)| value.parse::<i64>().ok())
+        .collect();
+    // По спецификации submission по умолчанию true.
     let submission = params
-        .get("submission")
-        .map(|value| value == "true" || value == "1")
-        .unwrap_or(false);
+        .iter()
+        .find(|(key, _)| key == "submission")
+        .map(|(_, value)| value == "true" || value == "1")
+        .unwrap_or(true);
 
-    let (db, config) = {
-        let state = state.read().await;
-        (state.db.clone(), state.config.clone())
+    let (db, config, ytm) = {
+        let app = state.read().await;
+        (app.db.clone(), app.config.clone(), app.ytm.clone())
     };
+    let now = chrono::Utc::now().timestamp();
 
-    match crate::scrobble::record_start(&db, &user.user_id, &id, "subsonic").await {
-        Ok(play_id) => {
-            if time_ms > 0 || submission {
+    for (index, id) in ids.iter().enumerate() {
+        let raw_time = times
+            .get(index)
+            .or_else(|| times.first())
+            .copied()
+            .unwrap_or(0);
+        let played_at = crate::scrobble::normalize_played_at(raw_time, now);
+
+        // Метаданные: локальная библиотека, теневая БД, live-fallback InnerTube.
+        let Some(info) = crate::scrobble::track_info_resolved(&ytm, &db, &user.user_id, id).await
+        else {
+            return fail(70, "Song not found");
+        };
+
+        if !submission {
+            // Now Playing: play-ряд ведём для истории веб-панели, но не
+            // дожидаемся порога — и в LB уходит только playing_now.
+            if let Ok(play_id) =
+                crate::scrobble::record_start(&db, &user.user_id, id, "subsonic").await
+            {
+                if raw_time > 0 {
+                    let _ = crate::scrobble::update_play(
+                        &db,
+                        &config,
+                        &user.user_id,
+                        play_id,
+                        raw_time,
+                        false,
+                    )
+                    .await;
+                }
+            }
+            crate::scrobble::now_playing(&db, &config, &user.user_id, &info).await;
+            continue;
+        }
+
+        // Факт прослушивания.
+        match crate::scrobble::record_start(&db, &user.user_id, id, "subsonic").await {
+            Ok(play_id) => {
                 let _ = crate::scrobble::update_play(
                     &db,
                     &config,
                     &user.user_id,
                     play_id,
-                    time_ms,
-                    submission,
+                    raw_time,
+                    true,
                 )
                 .await;
             }
-            ok(json!({}))
+            Err(_) => return fail(70, "Song not found"),
         }
-        Err(_) => fail(70, "Song not found"),
+
+        let allowed = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT scrobble_enabled, scrobble_ytm FROM users WHERE user_id = ?",
+        )
+        .bind(&user.user_id)
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten()
+        .map(|(enabled, ytm_switch)| {
+            crate::scrobble::scrobbling_allowed(enabled != 0, ytm_switch != 0, id)
+        })
+        .unwrap_or(false);
+        if allowed {
+            match crate::scrobble::queue_submission(&db, &user.user_id, id, &info, played_at, None)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(
+                        "scrobble queued for {} ({} — {})",
+                        user.username,
+                        info.artist,
+                        info.title
+                    );
+                }
+                Ok(false) => tracing::debug!("scrobble deduped for {}", user.username),
+                Err(error) => {
+                    tracing::warn!("scrobble queue failed: {error:#}");
+                }
+            }
+        }
     }
+
+    ok(json!({}))
 }
 
 async fn get_starred(
