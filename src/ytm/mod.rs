@@ -356,9 +356,13 @@ pub async fn search_global(
 
 /// Store metadata in the shared shadow DB so stream, cover and scrobble
 /// requests can find the song later without asking YouTube again.
-/// Апсерт аккуратный: пустые значения и плейсхолдер-артист «YouTube Music»
-/// (радио и загруженные видео без страницы артиста) не затирают хорошие
-/// метаданные, уже собранные из поиска или лайков.
+/// Артист и альбом закрепляются при первом появлении трека: парсинг никогда
+/// не перезаписывает их другими непустыми значениями. Скроббл уходит в
+/// Last.fm/ListenBrainz ровно под теми artist/album, что лежат в теневой БД,
+/// поэтому их изменение разрезало бы историю прослушиваний на несовпадающие
+/// страницы. Парсинг лишь заполняет пустые значения и заменяет
+/// плейсхолдер-артиста «YouTube Music» (радио и загруженные видео без
+/// страницы артиста); название, длительность и обложка обновляются как раньше.
 async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let mut tx = db.begin().await?;
@@ -372,9 +376,11 @@ async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
              ON CONFLICT (video_id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE ytm_tracks.title END,
                 artist = CASE
+                    WHEN ytm_tracks.artist != '' AND ytm_tracks.artist != ? THEN ytm_tracks.artist
                     WHEN excluded.artist != '' AND excluded.artist != ? THEN excluded.artist
                     ELSE ytm_tracks.artist END,
-                album = CASE WHEN excluded.album != '' THEN excluded.album ELSE ytm_tracks.album END,
+                album = CASE WHEN ytm_tracks.album != '' THEN ytm_tracks.album
+                             ELSE excluded.album END,
                 duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
                                    ELSE ytm_tracks.duration_ms END,
                 thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail
@@ -388,6 +394,7 @@ async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
         .bind(&song.thumbnail)
         .bind(now)
         .bind(now)
+        .bind(ARTIST_NAME)
         .bind(ARTIST_NAME)
         .execute(&mut *tx)
         .await?;
@@ -1621,6 +1628,81 @@ mod tests {
             meta.thumbnail,
             "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg"
         );
+    }
+
+    #[tokio::test]
+    async fn remember_never_changes_artist_or_album() {
+        let db = crate::db::test_pool().await;
+        let first = Song {
+            video_id: "9bZkp7q19f0".into(),
+            title: "Gangnam Style".into(),
+            artist: "PSY".into(),
+            album: "Psy 6".into(),
+            duration_secs: 253,
+            thumbnail: "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg".into(),
+        };
+        remember(&db, std::slice::from_ref(&first)).await.unwrap();
+
+        // Повторный парсинг той же страницы (другой путь InnerTube) приносит
+        // другие строки: артиста с фичей, другой альбом. Скробблы уходят в
+        // Last.fm/ListenBrainz под artist/album из теневой БД, поэтому их
+        // перезапись разрезала бы историю прослушиваний — закрепляем первое
+        // значение.
+        let reparsed = Song {
+            title: "Gangnam Style (강남스타일) M/V".into(),
+            artist: "PSY, Jung Hyo-geun".into(),
+            album: "Psy 6th Album Part 1".into(),
+            duration_secs: 254,
+            ..first.clone()
+        };
+        remember(&db, &[reparsed]).await.unwrap();
+
+        let meta = track_meta(&db, "9bZkp7q19f0").await.unwrap();
+        assert_eq!(meta.artist, "PSY");
+        assert_eq!(meta.album, "Psy 6");
+        // Название и длительность не закреплены — берём свежие значения.
+        assert_eq!(meta.title, "Gangnam Style (강남스타일) M/V");
+        assert_eq!(meta.duration_ms, 254_000);
+
+        // Плейсхолдер «YouTube Music» и пустой альбом не «настоящие» значения:
+        // парсинг заполняет их, но настоящее значение снова не меняет.
+        let radio = Song {
+            video_id: "aaaaaaaaaaa".into(),
+            title: "Mixed Track".into(),
+            artist: ARTIST_NAME.into(),
+            album: String::new(),
+            duration_secs: 200,
+            thumbnail: String::new(),
+        };
+        remember(&db, &[radio.clone()]).await.unwrap();
+        remember(
+            &db,
+            &[Song {
+                artist: "French 79".into(),
+                album: "Olympic".into(),
+                ..radio.clone()
+            }],
+        )
+        .await
+        .unwrap();
+        let meta = track_meta(&db, "aaaaaaaaaaa").await.unwrap();
+        assert_eq!(meta.artist, "French 79");
+        assert_eq!(meta.album, "Olympic");
+
+        // Третий парсинг поверх заполненных значений уже ничего не меняет.
+        remember(
+            &db,
+            &[Song {
+                artist: "French 79 feat. Sarah Rebecca".into(),
+                album: "Olympic (Deluxe)".into(),
+                ..radio
+            }],
+        )
+        .await
+        .unwrap();
+        let meta = track_meta(&db, "aaaaaaaaaaa").await.unwrap();
+        assert_eq!(meta.artist, "French 79");
+        assert_eq!(meta.album, "Olympic");
     }
 
     #[tokio::test]
