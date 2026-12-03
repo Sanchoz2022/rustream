@@ -36,9 +36,9 @@ struct ScrobbleSettings {
     scrobble_ytm: i64,
 }
 
-/// Metadata for scrobbling. `ytm-` ids are looked up in the user's own
-/// YouTube Music cache, because they have no row in the local library.
-pub async fn track_info(db: &SqlitePool, user_id: &str, track_id: &str) -> Option<TrackInfo> {
+/// Metadata for scrobbling. `ytm-` ids are looked up in the shared YouTube
+/// Music shadow DB, because they have no row in the local library.
+pub async fn track_info(db: &SqlitePool, _user_id: &str, track_id: &str) -> Option<TrackInfo> {
     let row: Option<(String, String, String, i64)> = sqlx::query_as(
         "SELECT t.title, ar.name, a.title, t.duration_ms
          FROM tracks t
@@ -61,7 +61,7 @@ pub async fn track_info(db: &SqlitePool, user_id: &str, track_id: &str) -> Optio
     }
 
     let video_id = crate::ytm::video_id(track_id)?;
-    let meta = crate::ytm::track_meta(db, user_id, video_id).await?;
+    let meta = crate::ytm::track_meta(db, video_id).await?;
     Some(TrackInfo {
         title: meta.title,
         artist: meta.artist,

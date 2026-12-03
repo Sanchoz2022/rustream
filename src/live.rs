@@ -116,17 +116,14 @@ async fn top_artists(db: &SqlitePool, user_id: &str) -> HashMap<String, i64> {
     rows.into_iter().collect()
 }
 
-async fn ytm_candidates(
-    db: &SqlitePool,
-    user_id: &str,
-    limit: i64,
-) -> Vec<(String, String, String, String, i64)> {
+async fn ytm_candidates(db: &SqlitePool, limit: i64) -> Vec<(String, String, String, String, i64)> {
+    // Теневая БД общая: кандидаты Live — все известные серверу треки YouTube,
+    // дизлайки конкретного профиля отфильтровываются ниже.
     sqlx::query_as(
         "SELECT video_id, title, artist, album, duration_ms
-         FROM ytm_tracks WHERE user_id = ?
+         FROM ytm_tracks
          ORDER BY last_used_at DESC LIMIT ?",
     )
-    .bind(user_id)
     .bind(limit)
     .fetch_all(db)
     .await
@@ -189,7 +186,7 @@ pub async fn live_queue(db: &SqlitePool, user_id: &str, count: i64) -> Result<Ve
     // YouTube Music: tracks the profile already knows, mixed in at up to a
     // third of the stream so Live is not limited to what is stored locally.
     let mut ytm_scored: Vec<(f64, Value)> = Vec::new();
-    for (index, (video_id, title, artist, album, duration_ms)) in ytm_candidates(db, user_id, 200)
+    for (index, (video_id, title, artist, album, duration_ms)) in ytm_candidates(db, 200)
         .await
         .into_iter()
         .enumerate()
@@ -203,9 +200,10 @@ pub async fn live_queue(db: &SqlitePool, user_id: &str, count: i64) -> Result<Ve
         if index < 10 {
             score -= 4.0;
         }
+        let starred = star_map.contains(&id);
         ytm_scored.push((
             score,
-            ytm_track_json(&video_id, &title, &artist, &album, duration_ms),
+            ytm_track_json(&video_id, &title, &artist, &album, duration_ms, starred, 0),
         ));
     }
     ytm_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -502,15 +500,16 @@ mod tests {
         }
     }
 
-    async fn seed_ytm(db: &SqlitePool, user_id: &str, count: i64) {
+    async fn seed_ytm(db: &SqlitePool, count: i64) {
+        // Теневая БД метаданных общая — пользователь передаётся только в
+        // вызов live_queue.
         for index in 0..count {
             sqlx::query(
                 "INSERT INTO ytm_tracks
-                     (user_id, video_id, title, artist, album, duration_ms,
+                     (video_id, title, artist, album, duration_ms,
                       thumbnail, created_at, last_used_at)
-                 VALUES (?1, ?2, ?3, 'YT artist', 'YT album', 200000, '', 0, ?4)",
+                 VALUES (?1, ?2, 'YT artist', 'YT album', 200000, '', 0, ?3)",
             )
-            .bind(user_id)
             .bind(format!("vid{index}"))
             .bind(format!("YT {index}"))
             .bind(index)
@@ -524,7 +523,7 @@ mod tests {
     async fn live_queue_mixes_youtube_tracks_with_the_library() {
         let db = crate::db::test_pool().await;
         seed_local(&db, 6).await;
-        seed_ytm(&db, "u1", 4).await;
+        seed_ytm(&db, 4).await;
 
         let queue = live_queue(&db, "u1", 9).await.unwrap();
         let ids: Vec<&str> = queue
@@ -548,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn live_queue_works_with_youtube_tracks_only() {
         let db = crate::db::test_pool().await;
-        seed_ytm(&db, "u2", 3).await;
+        seed_ytm(&db, 3).await;
 
         let queue = live_queue(&db, "u2", 5).await.unwrap();
         assert_eq!(queue.len(), 3);
