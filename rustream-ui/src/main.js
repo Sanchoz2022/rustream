@@ -3066,6 +3066,7 @@ async function renderYtm(seq) {
           </span>
           <span class="ytm-source-badge">YT</span>
           <span class="ytm-row-time">${formatTime(track.duration)}</span>
+          <button class="icon-btn" data-action="ytm-radio" data-list="${list}" data-index="${index}" title="Радио по треку: похожие песни">${icon('radio')}</button>
           <button class="icon-btn" data-action="ytm-queue-one" data-list="${list}" data-index="${index}" title="В очередь">${icon('queue')}</button>
         </div>`,
         )
@@ -3284,11 +3285,27 @@ document.addEventListener('click', async (event) => {
   }
   if (action === 'play-ytm-row') {
     const index = Number(actionEl.dataset.index);
-    if (event.target.closest('[data-action="like"], [data-action="dislike"], [data-action="add-to-playlist"]')) return;
+    if (event.target.closest('[data-action="like"], [data-action="dislike"], [data-action="add-to-playlist"], [data-action="ytm-radio"]')) return;
     const list = state.ytmLists?.[actionEl.dataset.list];
     if (!list?.length) return;
     setLiveMode(false);
     await player.playTracks(list, index);
+    return;
+  }
+  if (action === 'ytm-radio') {
+    const list = state.ytmLists?.[actionEl.dataset.list];
+    const track = list?.[Number(actionEl.dataset.index)];
+    if (!track?.id?.startsWith('ytm-')) return;
+    toast(`Строю радио по «${track.title}»…`);
+    try {
+      const tracks = await api.ytmRadio(track.id.slice(4));
+      if (!tracks.length) return toast('Радио пустое — YouTube не ответил', 'warn');
+      setLiveMode(false);
+      await player.playTracks(tracks, 0);
+      toast(`Радио по «${track.title}»: ${tracks.length} трек(ов)`);
+    } catch (error) {
+      toast('Радио не построилось — проверьте YouTube Music в профиле', 'warn');
+    }
     return;
   }
   if (action === 'ytm-queue-one') {

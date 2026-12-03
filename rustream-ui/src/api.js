@@ -360,6 +360,13 @@ export async function ytmHistory(limit = 40) {
   return data?.tracks || [];
 }
 
+/** Радио YouTube Music: очередь похожих треков от выбранного. */
+export async function ytmRadio(videoId, limit = 25) {
+  const params = new URLSearchParams({ videoId, limit: String(limit) });
+  const data = await jsonFetch(`/api/ytm/radio?${params.toString()}`);
+  return data?.tracks || [];
+}
+
 /** Сводит лайки профиля и подключённого аккаунта YouTube Music. */
 export function syncYtmLikes() {
   return jsonFetch('/api/ytm/likes/sync', { method: 'POST' });

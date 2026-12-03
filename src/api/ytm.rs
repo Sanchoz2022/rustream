@@ -162,6 +162,44 @@ pub async fn api_history(
     }
 }
 
+/// Радио YouTube Music: очередь похожих треков для кнопки «Радио» в плеере.
+pub async fn api_radio(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(id) = params.get("videoId").or_else(|| params.get("id")) else {
+        return fail(StatusCode::BAD_REQUEST, "videoId is required");
+    };
+    let Some(video_id) = ytm::video_id(id) else {
+        return fail(StatusCode::BAD_REQUEST, "videoId is not a YouTube Music track");
+    };
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, 100);
+
+    let (db, config, ytm_state) = {
+        let state = state.read().await;
+        (state.db.clone(), state.config.clone(), state.ytm.clone())
+    };
+    if !config.ytm_enabled {
+        return fail_code(
+            StatusCode::NOT_FOUND,
+            "ytm_disabled",
+            "YouTube Music отключён на этом сервере",
+        );
+    }
+    match ytm::radio(&ytm_state, &db, &user.user_id, video_id, limit).await {
+        Ok(tracks) => Json(json!({ "tracks": tracks })).into_response(),
+        Err(error) => {
+            tracing::warn!("YouTube Music radio failed: {error:#}");
+            fail(StatusCode::BAD_GATEWAY, "YouTube Music не ответил на радио")
+        }
+    }
+}
+
 /// Сводит лайки профиля и подключённого аккаунта YouTube Music: liked songs
 /// становятся локальными звёздами, а локальные звёзды треков YouTube, которых
 /// нет в аккаунте, уходят в него.

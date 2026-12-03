@@ -81,6 +81,7 @@ pub fn protected_routes() -> Router<Arc<RwLock<AppState>>> {
         .route("/api/ytm/search", get(ytm::api_search))
         .route("/api/ytm/liked", get(ytm::api_liked))
         .route("/api/ytm/history", get(ytm::api_history))
+        .route("/api/ytm/radio", get(ytm::api_radio))
         .route("/api/ytm/likes/sync", post(ytm::api_sync_likes))
         .route(
             "/api/admin/lastfm",
