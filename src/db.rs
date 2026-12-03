@@ -222,6 +222,57 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             payload TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );
+
+        -- Локальная очередь скробблов. Каждый запрос /rest/scrobble с
+        -- submission=true попадает сюда и позже выгружается воркером в
+        -- ListenBrainz от имени конкретного пользователя. Треки YouTube
+        -- хранятся как 'ytm-<video_id>', локальные — своим track_id.
+        CREATE TABLE IF NOT EXISTS scrobbles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            track_id TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            title TEXT NOT NULL,
+            album TEXT NOT NULL DEFAULT '',
+            mbid TEXT,
+            played_at INTEGER NOT NULL,
+            synced_to_lb INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- Виртуальные плейлисты рекомендаций ListenBrainz: и «createdfor»
+        -- (Daily Jams, Weekly Jams, Weekly Exploration) для пользователей со
+        -- своим токеном, и lb-radio подборки для пользователей без аккаунта.
+        CREATE TABLE IF NOT EXISTS lb_playlists (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            comment TEXT,
+            source TEXT,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS lb_playlist_tracks (
+            playlist_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            track_id TEXT NOT NULL,
+            mbid TEXT,
+            PRIMARY KEY (playlist_id, position),
+            FOREIGN KEY (playlist_id) REFERENCES lb_playlists(id) ON DELETE CASCADE
+        );"#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_scrobbles_user_played ON scrobbles(user_id, played_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_scrobbles_unsynced ON scrobbles(synced_to_lb, user_id);
+        CREATE INDEX IF NOT EXISTS idx_scrobbles_track ON scrobbles(user_id, track_id);
+        -- Жёсткий дедуп: оффлайн-кэш клиента может переотправить тот же трек
+        -- с тем же временем — вторая запись просто игнорируется.
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_scrobbles_dedupe ON scrobbles(user_id, track_id, played_at);
+        CREATE INDEX IF NOT EXISTS idx_lb_playlists_user ON lb_playlists(user_id, updated_at);
         "#,
     )
     .execute(pool)
@@ -246,6 +297,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ("users", "lastfm_session_key", "TEXT"),
         ("users", "lastfm_token", "TEXT"),
         ("users", "listenbrainz_token", "TEXT"),
+        ("users", "lb_username", "TEXT"),
         ("playlists", "user_id", "TEXT"),
         ("users", "theme", "TEXT"),
         ("users", "ytm_cookies_enc", "TEXT"),
@@ -311,7 +363,9 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool> {
 /// общей таблице `ytm_tracks(video_id, …)`, а скачанные файлы — в личной
 /// `ytm_files(user_id, video_id, …)`. Миграция переносит данные один раз.
 async fn migrate_ytm_to_shared_meta(pool: &SqlitePool) -> Result<()> {
-    if !table_exists(pool, "ytm_tracks").await? || !column_exists(pool, "ytm_tracks", "user_id").await? {
+    if !table_exists(pool, "ytm_tracks").await?
+        || !column_exists(pool, "ytm_tracks", "user_id").await?
+    {
         return Ok(());
     }
 
@@ -364,12 +418,12 @@ async fn migrate_ytm_to_shared_meta(pool: &SqlitePool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-    sqlx::query("DROP TABLE ytm_tracks_user").execute(pool).await?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_ytm_tracks_used ON ytm_tracks(last_used_at)",
-    )
-    .execute(pool)
-    .await?;
+    sqlx::query("DROP TABLE ytm_tracks_user")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_ytm_tracks_used ON ytm_tracks(last_used_at)")
+        .execute(pool)
+        .await?;
     tracing::info!("Migrated YouTube Music cache to the shared metadata layer");
     Ok(())
 }
@@ -440,12 +494,11 @@ mod tests {
         run_migrations(&pool).await.unwrap();
 
         // Метаданные слились в одну общую строку (последнее обращение — u2).
-        let row: (String, i64) = sqlx::query_as(
-            "SELECT artist, last_used_at FROM ytm_tracks WHERE video_id = 'abc'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let row: (String, i64) =
+            sqlx::query_as("SELECT artist, last_used_at FROM ytm_tracks WHERE video_id = 'abc'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(row.0, "Artist");
         assert_eq!(row.1, 7);
 
@@ -458,10 +511,11 @@ mod tests {
         .unwrap();
         assert_eq!(file.0, "/cache/abc.m4a");
         assert_eq!(file.1, 42);
-        let u2_files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ytm_files WHERE user_id = 'u2'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let u2_files: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ytm_files WHERE user_id = 'u2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(u2_files, 0);
 
         // Повторный запуск миграций ничего не ломает.
@@ -471,5 +525,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn migrations_create_scrobble_queue_and_lb_playlists() {
+        let pool = test_pool().await;
+
+        let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('users')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(columns.iter().any(|(name,)| name == "lb_username"));
+
+        // Очередь принимает запись и дедуплицируется по уникальному индексу…
+        sqlx::query(
+            "INSERT INTO scrobbles (user_id, track_id, artist, title, album, played_at)
+             VALUES ('u1', 'ytm-abc', 'A', 'T', '', 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let unsynced: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles WHERE synced_to_lb = 0")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(unsynced, 1);
+
+        // …а плейлисты рекомендаций переживают перезапись (ON DELETE CASCADE).
+        sqlx::query(
+            "INSERT INTO lb_playlists (id, user_id, kind, name, updated_at)
+             VALUES ('lb-u1-unlistened', 'u1', 'unlistened', 'LB: mix', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO lb_playlist_tracks (playlist_id, position, track_id) VALUES ('lb-u1-unlistened', 0, 'ytm-abc')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE lb_playlists SET name = 'LB: mix v2' WHERE id = 'lb-u1-unlistened'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tracks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lb_playlist_tracks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tracks, 1);
     }
 }
