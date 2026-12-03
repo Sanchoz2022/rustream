@@ -1674,7 +1674,7 @@ mod tests {
             duration_secs: 200,
             thumbnail: String::new(),
         };
-        remember(&db, &[radio.clone()]).await.unwrap();
+        remember(&db, std::slice::from_ref(&radio)).await.unwrap();
         remember(
             &db,
             &[Song {
