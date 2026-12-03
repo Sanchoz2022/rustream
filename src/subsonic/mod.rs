@@ -1577,8 +1577,11 @@ async fn get_random_songs(
     ok(json!({ "randomSongs": { "song": songs } }))
 }
 
-/// Похожие песни: для трека YouTube Music — радио InnerTube (`next`, очередь
-/// RDAMVM), для локального трека — прежнее поведение (случайные песни).
+/// Похожие песни: если сервер сконфигурирован с ListenBrainz (личный токен
+/// пользователя или сервисный токен), сначала пробуем lb-radio по артисту
+/// сида с фильтром уже заскроббленного. Нет результата — прежнее поведение:
+/// для трека YouTube Music радио InnerTube (`next`, очередь RDAMVM), для
+/// локального трека — случайные песни.
 async fn get_similar_songs(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
@@ -1592,10 +1595,46 @@ async fn get_similar_songs(
         let state = state.read().await;
         (state.config.clone(), state.ytm.clone())
     };
+    let count = int_param(&params, "count", 25).clamp(1, 100) as usize;
+
+    // Сид-артист: для трека YouTube — из теневой БД (с live-fallback),
+    // для локального трека — из фонотеки.
+    let seed_artist: Option<String> = if let Some(video_id) = crate::ytm::video_id(&id) {
+        crate::ytm::ensure_meta(&ytm, &db, &user.user_id, video_id)
+            .await
+            .ok()
+            .map(|meta| meta.artist)
+    } else {
+        sqlx::query_as::<_, (String,)>(
+            "SELECT ar.name FROM tracks t JOIN artists ar ON ar.artist_id = t.artist_id
+             WHERE t.track_id = ?",
+        )
+        .bind(&id)
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten()
+        .map(|(name,)| name)
+    };
+
+    if let Some(seed_artist) = seed_artist {
+        if let Some(track_ids) =
+            crate::lb::similar_by_seed(&state, &db, &user.user_id, &seed_artist, count).await
+        {
+            let (entries, _duration) = render_track_entries(&db, &user.user_id, &track_ids).await;
+            if !entries.is_empty() {
+                // Один обработчик на оба метода: getSimilarSongs (v1) и
+                // getSimilarSongs2 ждут разные корневые элементы.
+                return ok(json!({
+                    "similarSongs": { "song": entries.clone() },
+                    "similarSongs2": { "song": entries }
+                }));
+            }
+        }
+    }
 
     if let Some(video_id) = crate::ytm::video_id(&id) {
         if config.ytm_enabled {
-            let count = int_param(&params, "count", 25).clamp(1, 100) as usize;
             let disliked: HashSet<String> = sqlx::query_scalar(
                 "SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track'",
             )
@@ -1616,7 +1655,7 @@ async fn get_similar_songs(
                     // Один обработчик на оба метода: getSimilarSongs (v1) и
                     // getSimilarSongs2 ждут разные корневые элементы.
                     return ok(json!({
-                        "similarSongs": { "song": songs },
+                        "similarSongs": { "song": songs.clone() },
                         "similarSongs2": { "song": songs }
                     }));
                 }
@@ -2086,6 +2125,68 @@ async fn get_playlists(
         )
         .collect();
 
+    let mut playlists = playlists;
+
+    // Виртуальные плейлисты рекомендаций ListenBrainz: каждый пользователь
+    // видит только свои (Daily Jams / Weekly Jams / Weekly Exploration /
+    // Непрослушанный микс / локальное радио по вкусу).
+    let lb_rows: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT id, name, comment, updated_at FROM lb_playlists
+         WHERE user_id = ? ORDER BY updated_at DESC",
+    )
+    .bind(&user.user_id)
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+    if !lb_rows.is_empty() {
+        let stats: HashMap<String, (i64, i64)> = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT pt.playlist_id, COUNT(*),
+                    COALESCE(SUM(COALESCE(t.duration_ms, y.duration_ms, 0)), 0)
+             FROM lb_playlist_tracks pt
+             LEFT JOIN tracks t ON t.track_id = pt.track_id
+             LEFT JOIN ytm_tracks y ON 'ytm-' || y.video_id = pt.track_id
+             GROUP BY pt.playlist_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, count, duration_ms)| (id, (count, duration_ms)))
+        .collect();
+        let covers: HashMap<String, String> = sqlx::query_as(
+            "SELECT playlist_id, track_id FROM lb_playlist_tracks WHERE position = 0",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        for (id, name, comment, updated) in lb_rows {
+            let Some((count, duration_ms)) = stats.get(&id).copied() else {
+                continue;
+            };
+            if count == 0 {
+                // Пустая подборка — LB ещё не сгенерировал/не зарезолвился.
+                continue;
+            }
+            playlists.push(json!({
+                "id": id,
+                "name": name,
+                "owner": user.username,
+                "comment": comment,
+                "public": false,
+                "songCount": count,
+                "duration": duration_ms / 1000,
+                "created": iso(updated),
+                "changed": iso(updated),
+                "coverArt": covers.get(&id).cloned().unwrap_or(id.clone())
+            }));
+        }
+    }
+
+    // Подборки протухли — обновляем тихо в фоне, getPlaylists не ждёт.
+    crate::lb::refresh_in_background(state.clone(), &user.user_id, 30 * 60).await;
+
     ok(json!({ "playlists": { "playlist": playlists } }))
 }
 
@@ -2098,6 +2199,11 @@ async fn get_playlist(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+
+    // Виртуальные плейлисты рекомендаций ListenBrainz — только для чтения.
+    if id.starts_with("lb-") {
+        return lb_playlist_response(&db, &user, &id).await;
+    }
 
     let playlist: Option<(String, String, String, Option<String>, Option<String>, i64, i64)> = sqlx::query_as(
         "SELECT playlist_id, name, owner, comment, user_id, created_at, changed_at FROM playlists WHERE playlist_id = ?",
@@ -2117,94 +2223,18 @@ async fn get_playlist(
 
     // Плоский список позиций: одна запись может быть локальным треком или
     // треком YouTube Music — оба рендерим в общей очереди плейлиста.
-    let ids: Vec<(String,)> = sqlx::query_as(
+    let ids: Vec<String> = sqlx::query_as(
         "SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position",
     )
     .bind(&playlist_id)
     .fetch_all(&db)
     .await
-    .unwrap_or_default();
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(id,)| id)
+    .collect();
 
-    let star_map = starred_ids(&db, &user.user_id, "track").await;
-    let mut entries: Vec<Value> = Vec::with_capacity(ids.len());
-    let mut duration: i64 = 0;
-
-    for (track_id,) in &ids {
-        if let Some(video_id) = crate::ytm::video_id(track_id) {
-            if let Some(meta) = crate::ytm::track_meta(&db, video_id).await {
-                duration += meta.duration_ms;
-                entries.push(ytm_song_json(&meta, star_map.contains(track_id)));
-            }
-            continue;
-        }
-        let row: Option<(
-            String,
-            String,
-            i64,
-            i64,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            String,
-            String,
-            i64,
-            String,
-            String,
-            String,
-            Option<i64>,
-            Option<i64>,
-            String,
-        )> = sqlx::query_as(
-            "SELECT t.track_id, t.title, COALESCE(t.track_number,0), t.duration_ms, t.file_size,
-                        t.bitrate, t.sample_rate, t.suffix, t.content_type, t.created_at,
-                        a.album_id, a.title, ar.name, a.year, a.created_at, ar.artist_id
-                 FROM tracks t JOIN albums a ON a.album_id = t.album_id
-                 JOIN artists ar ON ar.artist_id = t.artist_id WHERE t.track_id = ?",
-        )
-        .bind(track_id)
-        .fetch_optional(&db)
-        .await
-        .unwrap_or(None);
-        if let Some((
-            track_id,
-            title,
-            track,
-            track_duration,
-            size,
-            bitrate,
-            _sample,
-            suffix,
-            ctype,
-            t_created,
-            album_id,
-            album_title,
-            artist,
-            year,
-            _ac,
-            artist_id,
-        )) = row
-        {
-            duration += track_duration;
-            entries.push(song_json(
-                &track_id,
-                &title,
-                &album_title,
-                &album_id,
-                &artist,
-                &artist_id,
-                Some(track),
-                year,
-                track_duration / 1000,
-                bitrate,
-                size,
-                &suffix,
-                &ctype,
-                "",
-                t_created,
-                star_map.contains(&track_id),
-            ));
-        }
-    }
+    let (entries, duration) = render_track_entries(&db, &user.user_id, &ids).await;
 
     ok(json!({
         "playlist": {
@@ -2218,6 +2248,157 @@ async fn get_playlist(
             "created": iso(created),
             "changed": iso(changed),
             "coverArt": playlist_id,
+            "entry": entries
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Плейлисты ListenBrainz (виртуальные, только для чтения)
+// ---------------------------------------------------------------------------
+
+/// Один трек плейлиста в субсоник-форме (локальный или YouTube Music).
+/// Возвращает (json, длительность в мс).
+async fn track_entry(db: &sqlx::SqlitePool, track_id: &str, starred: bool) -> Option<(Value, i64)> {
+    if let Some(video_id) = crate::ytm::video_id(track_id) {
+        let meta = crate::ytm::track_meta(db, video_id).await?;
+        return Some((ytm_song_json(&meta, starred), meta.duration_ms));
+    }
+    let row: Option<(
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT t.track_id, t.title, COALESCE(t.track_number,0), t.duration_ms, t.file_size,
+                t.bitrate, t.sample_rate, t.suffix, t.content_type, t.created_at,
+                a.album_id, a.title, ar.name, a.year, a.created_at, ar.artist_id
+         FROM tracks t JOIN albums a ON a.album_id = t.album_id
+         JOIN artists ar ON ar.artist_id = t.artist_id WHERE t.track_id = ?",
+    )
+    .bind(track_id)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+    let (
+        track_id,
+        title,
+        track,
+        track_duration,
+        size,
+        bitrate,
+        _sample,
+        suffix,
+        ctype,
+        created,
+        album_id,
+        album_title,
+        artist,
+        year,
+        _ac,
+        artist_id,
+    ) = row?;
+    Some((
+        song_json(
+            &track_id,
+            &title,
+            &album_title,
+            &album_id,
+            &artist,
+            &artist_id,
+            Some(track),
+            year,
+            track_duration / 1000,
+            bitrate,
+            size,
+            &suffix,
+            &ctype,
+            "",
+            created,
+            starred,
+        ),
+        track_duration,
+    ))
+}
+
+/// Список треков в субсоник-форме: используется плейлистами и радио.
+async fn render_track_entries(
+    db: &sqlx::SqlitePool,
+    user_id: &str,
+    track_ids: &[String],
+) -> (Vec<Value>, i64) {
+    let star_map = starred_ids(db, user_id, "track").await;
+    let mut entries: Vec<Value> = Vec::with_capacity(track_ids.len());
+    let mut duration: i64 = 0;
+    for track_id in track_ids {
+        if let Some((entry, track_duration)) =
+            track_entry(db, track_id, star_map.contains(track_id)).await
+        {
+            duration += track_duration;
+            entries.push(entry);
+        }
+    }
+    (entries, duration)
+}
+
+/// Плейлист рекомендации ListenBrainz для конкретного пользователя.
+async fn lb_playlist_response(db: &sqlx::SqlitePool, user: &AuthUser, id: &str) -> Json<Value> {
+    let row: Option<(String, String, Option<String>, String, i64)> = sqlx::query_as(
+        "SELECT user_id, name, comment, source, updated_at FROM lb_playlists WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+    let Some((owner_id, name, comment, source, updated)) = row else {
+        return fail(70, "Playlist not found");
+    };
+    if owner_id != user.user_id {
+        return fail(50, "Playlist belongs to another user");
+    }
+
+    let track_ids: Vec<String> = sqlx::query_as(
+        "SELECT track_id FROM lb_playlist_tracks WHERE playlist_id = ? ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(track_id,)| track_id)
+    .collect();
+
+    let (entries, duration) = render_track_entries(db, &user.user_id, &track_ids).await;
+
+    ok(json!({
+        "playlist": {
+            "id": id,
+            "name": name,
+            "owner": user.username,
+            "comment": comment,
+            "public": false,
+            "songCount": entries.len(),
+            "duration": duration / 1000,
+            "created": iso(updated),
+            "changed": iso(updated),
+            "source": source,
+            "coverArt": entries
+                .first()
+                .and_then(|entry| entry.get("coverArt").and_then(Value::as_str))
+                .unwrap_or(id)
+                .to_string(),
             "entry": entries
         }
     }))
