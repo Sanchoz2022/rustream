@@ -101,6 +101,44 @@ pub async fn liked(
     Ok(parse_songs(&data, limit))
 }
 
+/// Метаданные одного трека через endpoint `player`. Это то же место, откуда
+/// music.youtube.com берёт данные перед воспроизведением: работает и
+/// анонимно, и с cookies профиля. Нужен для live-fallback: если трека нет в
+/// теневой БД, сервер достаёт метаданные вживую и сохраняет их.
+pub async fn song_meta(
+    client: &reqwest::Client,
+    cookies: &[Cookie],
+    video_id: &str,
+) -> Result<Song> {
+    let data = call(
+        client,
+        "player",
+        cookies,
+        json!({ "videoId": video_id, "playbackContext": { "contentPlaybackContext": {} } }),
+    )
+    .await?;
+    parse_song_meta(&data, video_id)
+}
+
+/// Радио YouTube Music (бесконечный микс от трека) через endpoint `next`:
+/// тот же запрос, что делает веб-плеер при нажатии «Начать радио».
+pub async fn radio(
+    client: &reqwest::Client,
+    cookies: &[Cookie],
+    video_id: &str,
+    limit: usize,
+) -> Result<Vec<Song>> {
+    let data = call(
+        client,
+        "next",
+        cookies,
+        json!({ "videoId": video_id, "playlistId": format!("RDAMVM{video_id}") }),
+    )
+    .await?;
+    let songs = parse_radio(&data, video_id);
+    Ok(songs.into_iter().take(limit).collect())
+}
+
 /// Issues `like/like` or `like/removelike` for one video, so a rating set in
 /// the panel is also visible in the YouTube Music account.
 pub async fn set_like(
@@ -172,6 +210,153 @@ fn parse_songs(data: &Value, limit: usize) -> Vec<Song> {
         }
     }
     songs
+}
+
+/// `player` -> `videoDetails`. Длительность приходит строкой секунд, альбом
+/// не приходит вовсе — его знает только поиск, поэтому остаётся пустым.
+fn parse_song_meta(data: &Value, video_id: &str) -> Result<Song> {
+    let status = data.pointer("/playabilityStatus/status").and_then(Value::as_str);
+    if status.is_some_and(|status| status != "OK") {
+        let reason = data
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("video unavailable");
+        return Err(anyhow!("YouTube Music: {reason}"));
+    }
+    let details = data
+        .get("videoDetails")
+        .ok_or_else(|| anyhow!("YouTube Music: пустой ответ player"))?;
+    let id = details
+        .get("videoId")
+        .and_then(Value::as_str)
+        .unwrap_or(video_id);
+    let title = details
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if title.is_empty() {
+        return Err(anyhow!("YouTube Music: у трека нет названия"));
+    }
+    let duration_secs = details
+        .get("lengthSeconds")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse().ok())
+        .or_else(|| details.get("lengthSeconds").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let thumbnail = details
+        .pointer("/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|thumbs| thumbs.last())
+        .and_then(|thumb| thumb.get("url"))
+        .and_then(Value::as_str)
+        .map(upscale_thumbnail)
+        .unwrap_or_default();
+
+    Ok(Song {
+        video_id: id.to_string(),
+        title,
+        artist: details
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("YouTube Music")
+            .to_string(),
+        album: String::new(),
+        duration_secs,
+        thumbnail,
+    })
+}
+
+/// Очередь радио: `next` -> … -> `playlistPanelVideoRenderer`. Каждый элемент
+/// устроен как строка плейлиста: заголовок, строка «Исполнитель • Альбом •
+/// 3:59» и обложка.
+fn parse_radio(data: &Value, seed: &str) -> Vec<Song> {
+    let mut items = Vec::new();
+    collect_key(data, "playlistPanelVideoRenderer", &mut items);
+
+    let mut songs: Vec<Song> = Vec::new();
+    for item in items {
+        let Some(song) = parse_radio_item(item) else {
+            continue;
+        };
+        if song.video_id == seed {
+            continue;
+        }
+        if !songs
+            .iter()
+            .any(|existing| existing.video_id == song.video_id)
+        {
+            songs.push(song);
+        }
+    }
+    songs
+}
+
+fn parse_radio_item(item: &Value) -> Option<Song> {
+    let video_id = item
+        .pointer("/navigationEndpoint/watchEndpoint/videoId")
+        .or_else(|| item.pointer("/playlistItemData/videoId"))
+        .and_then(Value::as_str)?
+        .to_string();
+
+    let title = item
+        .get("title")
+        .map(runs_text)
+        .filter(|text| !text.is_empty())?;
+
+    let mut artists: Vec<String> = Vec::new();
+    let mut album = String::new();
+    let mut duration_secs = 0;
+    // В byline радио нет ссылок на страницы, поэтому порядок каноничен:
+    // «Исполнитель • Альбом • 3:59». У треков без альбома вторым сегментом
+    // идёт счётчик просмотров или лайков — его пропускаем.
+    for run in item
+        .get("longBylineText")
+        .map(runs_text)
+        .unwrap_or_default()
+        .split('•')
+    {
+        let text = run.trim();
+        if text.is_empty() || is_stat_segment(text) {
+            continue;
+        }
+        if let Some(seconds) = parse_duration(text) {
+            duration_secs = seconds;
+        } else if artists.is_empty() {
+            artists.push(text.to_string());
+        } else if album.is_empty() {
+            album = text.to_string();
+        }
+    }
+    // Длительность радио живёт в отдельном поле.
+    if duration_secs == 0 {
+        if let Some(text) = item.get("lengthText").map(runs_text) {
+            duration_secs = parse_duration(&text).unwrap_or(0);
+        }
+    }
+
+    let thumbnail = item
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| item.pointer("/thumbnail/thumbnails"))
+        .and_then(Value::as_array)
+        .and_then(|thumbs| thumbs.last())
+        .and_then(|thumb| thumb.get("url"))
+        .and_then(Value::as_str)
+        .map(upscale_thumbnail)
+        .unwrap_or_default();
+
+    Some(Song {
+        video_id,
+        title,
+        artist: if artists.is_empty() {
+            "YouTube Music".to_string()
+        } else {
+            artists.join(", ")
+        },
+        album,
+        duration_secs,
+        thumbnail,
+    })
 }
 
 fn parse_item(item: &Value) -> Option<Song> {
@@ -303,6 +488,19 @@ fn parse_duration(text: &str) -> Option<i64> {
         let value: i64 = part.parse().ok()?;
         Some(total * 60 + value)
     })
+}
+
+/// Статистика в byline («1,7 млрд просмотров», «Отметок "Нравится": 9,1 млн»):
+/// альбомом быть не должна.
+fn is_stat_segment(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("просмотров")
+        || lower.contains("нравится")
+        || lower.ends_with("views")
+        || lower.contains("likes")
+        || lower.ends_with("plays")
+        || lower.ends_with("visualizzazioni")
+        || lower.ends_with("vues")
 }
 
 /// `lh3.googleusercontent.com/...=w60-h60-l90-rj` -> 544px square.
@@ -449,5 +647,105 @@ mod tests {
         assert_eq!(parse_duration("3:59"), Some(239));
         assert_eq!(parse_duration("2.3B plays"), None);
         assert_eq!(parse_duration(""), None);
+    }
+
+    #[test]
+    fn view_counts_are_not_albums() {
+        assert!(is_stat_segment("1,7 млрд просмотров"));
+        assert!(is_stat_segment("2.3B views"));
+        assert!(is_stat_segment("1 млн просмотров"));
+        assert!(is_stat_segment("Отметок \"Нравится\": 9,1 млн"));
+        assert!(is_stat_segment("3.4K likes"));
+        assert!(!is_stat_segment("OK Computer"));
+    }
+
+    #[test]
+    fn parses_player_video_details() {
+        let data = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "9bZkp7q19f0",
+                "title": "Gangnam Style",
+                "author": "PSY",
+                "lengthSeconds": "253",
+                "thumbnail": { "thumbnails": [
+                    { "url": "https://i.ytimg.com/vi/9bZkp7q19f0/default.jpg" },
+                    { "url": "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg" }
+                ] }
+            }
+        });
+        let song = parse_song_meta(&data, "9bZkp7q19f0").unwrap();
+        assert_eq!(song.title, "Gangnam Style");
+        assert_eq!(song.artist, "PSY");
+        assert_eq!(song.duration_secs, 253);
+        assert_eq!(song.album, "");
+        assert_eq!(song.thumbnail, "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg");
+    }
+
+    #[test]
+    fn player_meta_reports_unplayable_video() {
+        let data = json!({
+            "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Video unavailable" },
+            "videoDetails": null
+        });
+        let error = parse_song_meta(&data, "bad").unwrap_err().to_string();
+        assert!(error.contains("Video unavailable"), "{error}");
+    }
+
+    #[test]
+    fn parses_radio_queue_and_skips_seed() {
+        let panel_item = |id: &str, title: &str, byline: &str| {
+            json!({
+                "playlistPanelVideoRenderer": {
+                    "title": { "runs": [{ "text": title }] },
+                    "longBylineText": { "runs": [{ "text": byline }] },
+                    "navigationEndpoint": { "watchEndpoint": { "videoId": id } },
+                    "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                        { "url": "https://lh3.googleusercontent.com/z=w60-h60-l90-rj" } ] } } }
+                }
+            })
+        };
+        let data = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "content": {
+                                            "musicQueueRenderer": {
+                                                "content": {
+                                                    "playlistPanelRenderer": {
+                                                        "contents": [
+                                                            panel_item("seed0000000", "Seed", "Radiohead • OK Computer • 4:47"),
+                                                            panel_item("next0000001", "Karma Police", "Radiohead • OK Computer • 4:21"),
+                                                            panel_item("next0000002", "No album", "PSY • 1,7 млрд просмотров • 3:59"),
+                                                            { "playlistPanelVideoRenderer": { "title": { "runs": [{ "text": "нет id" }] } } }
+                                                        ]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let songs = parse_radio(&data, "seed0000000");
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].video_id, "next0000001");
+        assert_eq!(songs[0].title, "Karma Police");
+        assert_eq!(songs[0].artist, "Radiohead");
+        assert_eq!(songs[0].album, "OK Computer");
+        assert_eq!(songs[0].duration_secs, 261);
+        // Счётчик просмотров не превращается в альбом.
+        assert_eq!(songs[1].video_id, "next0000002");
+        assert_eq!(songs[1].artist, "PSY");
+        assert_eq!(songs[1].album, "");
+        assert_eq!(songs[1].duration_secs, 239);
     }
 }
