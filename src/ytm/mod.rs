@@ -232,6 +232,21 @@ pub async fn list(
     Ok(Some(songs.iter().map(song_json).collect()))
 }
 
+/// Анонимный поиск YouTube Music (без cookies профиля). Служит резолверу
+/// рекомендаций ListenBrainz: трек из lb-radio/createdfor, которого нет в
+/// локальной фонотеке, ищется по «артист название» и сразу попадает в общую
+/// теневую БД — стрим и обложка потом работают без повторных запросов.
+pub async fn search_global(
+    state: &YtmState,
+    db: &SqlitePool,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let songs = innertube::search(&state.client, &[], query, limit).await?;
+    remember(db, &songs).await?;
+    Ok(songs.iter().map(song_json).collect())
+}
+
 /// Store metadata in the shared shadow DB so stream, cover and scrobble
 /// requests can find the song later without asking YouTube again.
 async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
@@ -502,27 +517,28 @@ pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
     .fetch_optional(db)
     .await
     .ok()?;
-    row.map(|(title, artist, album, duration_ms, thumbnail, created_at)| TrackMeta {
-        video_id: video_id.to_string(),
-        title,
-        artist,
-        album,
-        duration_ms,
-        thumbnail,
-        created_at,
-    })
+    row.map(
+        |(title, artist, album, duration_ms, thumbnail, created_at)| TrackMeta {
+            video_id: video_id.to_string(),
+            title,
+            artist,
+            album,
+            duration_ms,
+            thumbnail,
+            created_at,
+        },
+    )
 }
 
 /// Скачанный файл профиля, если он ещё жив в кэше.
 async fn cached_file(db: &SqlitePool, user_id: &str, video_id: &str) -> Option<PathBuf> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT file_path FROM ytm_files WHERE user_id = ? AND video_id = ?",
-    )
-    .bind(user_id)
-    .bind(video_id)
-    .fetch_optional(db)
-    .await
-    .ok()?;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT file_path FROM ytm_files WHERE user_id = ? AND video_id = ?")
+            .bind(user_id)
+            .bind(video_id)
+            .fetch_optional(db)
+            .await
+            .ok()?;
     let path = PathBuf::from(row?.0);
     tokio::fs::try_exists(&path).await.ok()?.then_some(path)
 }
@@ -543,7 +559,9 @@ pub async fn ensure_meta(
     let cookies = load_cookies(db, user_id).await?.unwrap_or_default();
     let song = innertube::song_meta(&state.client, &cookies, video_id).await?;
     remember(db, &[song]).await?;
-    track_meta(db, video_id).await.ok_or_else(|| anyhow!("meta vanished"))
+    track_meta(db, video_id)
+        .await
+        .ok_or_else(|| anyhow!("meta vanished"))
 }
 
 // ---------------------------------------------------------------------------
@@ -614,15 +632,14 @@ pub async fn album_tracks(
     artist: &str,
     album: &str,
 ) -> Result<Vec<Value>> {
-    let star_ids: HashSet<String> = sqlx::query_scalar(
-        "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track'",
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
+    let star_ids: HashSet<String> =
+        sqlx::query_scalar("SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track'")
+            .bind(user_id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
     let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
         "SELECT video_id, title, artist,
@@ -651,7 +668,11 @@ pub async fn album_tracks(
 
 /// Найти виртуальный альбом по id.
 pub async fn album_by_id(db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
-    albums(db).await.ok()?.into_iter().find(|album| album.id == album_id)
+    albums(db)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|album| album.id == album_id)
 }
 
 /// Радио YouTube Music от трека: очередь похожих песен, метаданные сразу
