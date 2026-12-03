@@ -26,6 +26,8 @@ pub async fn test_pool() -> SqlitePool {
 }
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+    migrate_ytm_to_shared_meta(pool).await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS users (
@@ -179,21 +181,31 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         );
 
         CREATE TABLE IF NOT EXISTS ytm_tracks (
-            user_id TEXT NOT NULL,
-            video_id TEXT NOT NULL,
+            video_id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             artist TEXT NOT NULL,
             album TEXT NOT NULL DEFAULT '',
             duration_ms INTEGER NOT NULL DEFAULT 0,
             thumbnail TEXT NOT NULL DEFAULT '',
-            file_path TEXT,
-            file_size INTEGER,
             created_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL
+        );
+
+        -- Теневая БД: общие метаданные YouTube Music (video_id одинаков для
+        -- всех пользователей), а скачанные файлы остаются личными.
+        CREATE TABLE IF NOT EXISTS ytm_files (
+            user_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            cached_at INTEGER NOT NULL,
             last_used_at INTEGER NOT NULL,
             PRIMARY KEY (user_id, video_id)
         );
 
-        CREATE INDEX IF NOT EXISTS idx_ytm_tracks_cached ON ytm_tracks(last_used_at) WHERE file_path IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_ytm_tracks_used ON ytm_tracks(last_used_at);
+        CREATE INDEX IF NOT EXISTS idx_ytm_tracks_artist ON ytm_tracks(artist);
+        CREATE INDEX IF NOT EXISTS idx_ytm_files_used ON ytm_files(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_id);
         CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist_id);
@@ -293,6 +305,75 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool> {
     Ok(row.is_some())
 }
 
+/// Ранние версии хранили метаданные YouTube Music в таблице
+/// `ytm_tracks(user_id, video_id, …, file_path, …)` — по копии на профиль.
+/// Метаданные у трека YouTube одни для всех, поэтому теперь они живут в
+/// общей таблице `ytm_tracks(video_id, …)`, а скачанные файлы — в личной
+/// `ytm_files(user_id, video_id, …)`. Миграция переносит данные один раз.
+async fn migrate_ytm_to_shared_meta(pool: &SqlitePool) -> Result<()> {
+    if !table_exists(pool, "ytm_tracks").await? || !column_exists(pool, "ytm_tracks", "user_id").await? {
+        return Ok(());
+    }
+
+    sqlx::query("ALTER TABLE ytm_tracks RENAME TO ytm_tracks_user")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE ytm_tracks (
+            video_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT NOT NULL DEFAULT '',
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            thumbnail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE ytm_files (
+            user_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            cached_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, video_id)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT OR REPLACE INTO ytm_tracks
+            (video_id, title, artist, album, duration_ms, thumbnail, created_at, last_used_at)
+        SELECT video_id, title, artist, album, MAX(duration_ms), thumbnail, MIN(created_at), MAX(last_used_at)
+        FROM ytm_tracks_user GROUP BY video_id
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT OR REPLACE INTO ytm_files
+            (user_id, video_id, file_path, file_size, cached_at, last_used_at)
+        SELECT user_id, video_id, file_path, COALESCE(file_size, 0), created_at, last_used_at
+        FROM ytm_tracks_user WHERE file_path IS NOT NULL
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("DROP TABLE ytm_tracks_user").execute(pool).await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_ytm_tracks_used ON ytm_tracks(last_used_at)",
+    )
+    .execute(pool)
+    .await?;
+    tracing::info!("Migrated YouTube Music cache to the shared metadata layer");
+    Ok(())
+}
+
 async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> Result<bool> {
     let rows: Vec<(i64, String)> = sqlx::query_as(&format!(
         "SELECT cid, name FROM pragma_table_info('{}')",
@@ -312,4 +393,83 @@ pub struct Track {
     pub cue_start_ms: Option<i64>,
     pub cue_end_ms: Option<i64>,
     pub content_type: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migrates_per_user_ytm_cache_to_shared_meta() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"CREATE TABLE ytm_tracks (
+                user_id TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                thumbnail TEXT NOT NULL DEFAULT '',
+                file_path TEXT,
+                file_size INTEGER,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, video_id)
+            );"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO ytm_tracks
+                (user_id, video_id, title, artist, album, duration_ms, thumbnail,
+                 file_path, file_size, created_at, last_used_at)
+               VALUES
+                ('u1', 'abc', 'Song', 'Artist', 'Album', 1000, 'thumb', '/cache/abc.m4a', 42, 1, 5),
+                ('u2', 'abc', 'Song', 'Artist', 'Album', 1000, 'thumb', NULL, NULL, 2, 7)"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        // Метаданные слились в одну общую строку (последнее обращение — u2).
+        let row: (String, i64) = sqlx::query_as(
+            "SELECT artist, last_used_at FROM ytm_tracks WHERE video_id = 'abc'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "Artist");
+        assert_eq!(row.1, 7);
+
+        // Файлы переехали в личную таблицу и привязаны к владельцу.
+        let file: (String, i64) = sqlx::query_as(
+            "SELECT file_path, file_size FROM ytm_files WHERE user_id = 'u1' AND video_id = 'abc'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(file.0, "/cache/abc.m4a");
+        assert_eq!(file.1, 42);
+        let u2_files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ytm_files WHERE user_id = 'u2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(u2_files, 0);
+
+        // Повторный запуск миграций ничего не ломает.
+        run_migrations(&pool).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ytm_tracks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }
