@@ -27,6 +27,7 @@ struct PlayRow {
     started_at: i64,
     scrobbled: i64,
     duration_ms: i64,
+    source: String,
 }
 
 /// Per-user switches that decide whether a play leaves the server.
@@ -235,7 +236,7 @@ pub async fn update_play(
     completed: bool,
 ) -> Result<()> {
     let row: Option<PlayRow> = sqlx::query_as(
-        "SELECT user_id, track_id, started_at, scrobbled, duration_ms FROM plays WHERE play_id = ?",
+        "SELECT user_id, track_id, started_at, scrobbled, duration_ms, source FROM plays WHERE play_id = ?",
     )
     .bind(play_id)
     .fetch_optional(db)
@@ -293,6 +294,21 @@ pub async fn update_play(
         }
         // ListenBrainz отправляется только через очередь scrobbles
         // (воркер crate::lb::run_sync_worker): с ретраями и без дублей.
+        // Путь /rest/scrobble (source=subsonic) уже поставил скроббл в
+        // очередь сам; сюда попадают прослушивания веб-плеера и прочих
+        // источников, у которых до LB иначе не дошло бы.
+        if play.source != "subsonic" {
+            match queue_submission(db, user_id, &play.track_id, &track, play.started_at, None).await
+            {
+                Ok(queued) => {
+                    if queued {
+                        tracing::debug!("web play of {} queued for ListenBrainz", play.track_id);
+                    }
+                }
+                Err(error) => tracing::warn!("scrobble queue failed: {error:#}"),
+            }
+        }
+
         let lastfm_key = settings.lastfm_session_key;
         let config = config.clone();
         let started_at = play.started_at;
@@ -540,5 +556,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, 3);
+    }
+
+    /// Минимальная фонотека из одного трека и пользователя u1.
+    async fn one_track_library(pool: &SqlitePool) {
+        sqlx::query("INSERT INTO users (user_id, username, created_at) VALUES ('u1', 'u1', 1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO artists (artist_id, name, created_at) VALUES ('a1', 'French 79', 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO albums (album_id, artist_id, title, created_at) VALUES ('al1', 'a1', 'Olympic', 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tracks (track_id, album_id, artist_id, title, duration_ms, file_path, file_size, created_at)
+             VALUES ('t1', 'al1', 'a1', 'Diamond Veins', 240000, '/music/t.flac', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_plays_are_queued_for_listenbrainz() {
+        let pool = crate::db::test_pool().await;
+        one_track_library(&pool).await;
+        let config = Config::default();
+
+        let play_id = record_start(&pool, "u1", "t1", "web").await.unwrap();
+        update_play(&pool, &config, "u1", play_id, 120_000, true)
+            .await
+            .unwrap();
+
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 1);
+        let played_at: i64 =
+            sqlx::query_scalar("SELECT played_at FROM scrobbles WHERE user_id = 'u1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        // Время прослушивания — момент старта play-ряда, не «сейчас».
+        let started_at: i64 = sqlx::query_scalar("SELECT started_at FROM plays WHERE play_id = ?")
+            .bind(play_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(played_at, started_at);
+
+        // Повторный вызов (клиент обновляет позицию) не дублирует:
+        // скроббл уже отмечен и очередь не трогается.
+        update_play(&pool, &config, "u1", play_id, 200_000, true)
+            .await
+            .unwrap();
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    #[tokio::test]
+    async fn subsonic_plays_are_not_queued_twice() {
+        let pool = crate::db::test_pool().await;
+        one_track_library(&pool).await;
+        let config = Config::default();
+
+        // /rest/scrobble ставит скроббл в очередь сам (см. subsonic::scrobble),
+        // update_play для source=subsonic второй раз ставить не должен.
+        let play_id = record_start(&pool, "u1", "t1", "subsonic").await.unwrap();
+        update_play(&pool, &config, "u1", play_id, 120_000, true)
+            .await
+            .unwrap();
+
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
+        // Но play-ряд отмечен как заскроббленный — история ведётся.
+        let scrobbled: i64 = sqlx::query_scalar("SELECT scrobbled FROM plays WHERE play_id = ?")
+            .bind(play_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(scrobbled, 1);
     }
 }
