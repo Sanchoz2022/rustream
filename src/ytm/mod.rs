@@ -327,7 +327,7 @@ pub async fn list(
     ))
 }
 
-/// `%запрос%` для LIKE с ESCAPE '\\': экранируем сам бэкслеш, затем % и _.
+/// `%запрос%` для LIKE с ESCAPE '\': экранируем сам бэкслеш, затем % и _.
 fn like_pattern(query: &str) -> String {
     let escaped = query
         .replace('\\', "\\\\")
