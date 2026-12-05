@@ -191,6 +191,28 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             last_used_at INTEGER NOT NULL
         );
 
+        -- Страницы альбомов (browseId MPREb…), обнаруженные поиском или
+        -- подгруженные целиком: год, обложка альбома, счётчик треков.
+        CREATE TABLE IF NOT EXISTS ytm_albums (
+            album_hash TEXT PRIMARY KEY,
+            browse_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            year INTEGER,
+            thumbnail TEXT NOT NULL DEFAULT '',
+            track_count INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            genre TEXT NOT NULL DEFAULT '',
+            fetched_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- Категории «Настроений и жанров» YouTube Music (FEmusic_moods_and_genres).
+        CREATE TABLE IF NOT EXISTS ytm_genres (
+            mood_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            fetched_at INTEGER NOT NULL
+        );
+
         -- Теневая БД: общие метаданные YouTube Music (video_id одинаков для
         -- всех пользователей), а скачанные файлы остаются личными.
         CREATE TABLE IF NOT EXISTS ytm_files (
@@ -305,12 +327,22 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ("users", "ytm_updated_at", "INTEGER"),
         ("users", "scrobble_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("users", "scrobble_ytm", "INTEGER NOT NULL DEFAULT 1"),
+        // Полная карточка трека YouTube Music: год и номер трека приходят со
+        // страницы альбома, жанр — из подборок «Настроений и жанров».
+        ("ytm_tracks", "year", "INTEGER"),
+        ("ytm_tracks", "track_number", "INTEGER"),
+        ("ytm_tracks", "genre", "TEXT NOT NULL DEFAULT ''"),
     ] {
         if !column_exists(pool, table, column).await? {
             let sql = format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, definition);
             sqlx::query(&sql).execute(pool).await?;
         }
     }
+    // Индекс по жанру возможен только после появления колонки: в цикле выше
+    // колонка добавляется, если её ещё нет.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_ytm_tracks_genre ON ytm_tracks(genre)")
+        .execute(pool)
+        .await?;
 
     // Old `stars` table had a primary key of (item_id, item_type), which
     // cannot represent one favourite per user. Rebuild it if necessary.
