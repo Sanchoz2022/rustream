@@ -32,16 +32,25 @@ pub const ID_PREFIX: &str = "ytm-";
 pub const ARTIST_ID: &str = "ytm";
 pub const ARTIST_NAME: &str = "YouTube Music";
 pub const ALBUM_PREFIX: &str = "ytm-album-";
+/// Виртуальный альбом жанра: `ytm-genre-<hash названия>`.
+pub const GENRE_PREFIX: &str = "ytm-genre-";
 /// googlevideo throttles long un-ranged downloads to real-time speed, but
 /// serves small ranges at full speed, so everything is fetched in chunks.
 /// 2 МиБ — крупный кусок, который CDN отдаёт на полной скорости, и при этом
 /// достаточно мелкий, чтобы Range-запросы не душились.
 const CHUNK: u64 = 2 * 1024 * 1024;
 /// Сколько Range-запросов к CDN держать в полёте одновременно при проксировании
-/// потока: пока плеер читает один кусок, следующий уже качается.
-const PIPELINE_DEPTH: usize = 2;
+/// потока: пока плеер читает один кусок, два следующих уже качаются. Три
+/// параллельных запроса по 2 МиБ — практический потолок без вреда для
+/// перемотки: глубже грелось окно отдачи, не скорость подкачки.
+const PIPELINE_DEPTH: usize = 3;
 const RESOLVE_TTL: Duration = Duration::from_secs(4 * 3600);
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Кэш обложек в памяти: (video_id, размер) -> байты. Гриды OpenSubsonic
+/// клиентов запрашивают десятки обложек за страницу — без кэша каждая
+/// уходила свежим запросом к CDN Google.
+const COVER_CACHE_LIMIT: usize = 512;
+const COVER_TTL: Duration = Duration::from_secs(12 * 3600);
 
 #[derive(Clone)]
 struct Resolved {
@@ -51,10 +60,19 @@ struct Resolved {
     at: Instant,
 }
 
+#[derive(Clone)]
+struct CachedCover {
+    content_type: String,
+    bytes: Bytes,
+    etag: String,
+    at: Instant,
+}
+
 pub struct YtmState {
     client: reqwest::Client,
     resolved: Mutex<HashMap<(String, String), Resolved>>,
     downloading: Arc<Mutex<HashSet<(String, String)>>>,
+    covers: Mutex<HashMap<(String, u32), CachedCover>>,
 }
 
 impl YtmState {
@@ -62,7 +80,13 @@ impl YtmState {
         let mut builder = reqwest::Client::builder()
             .user_agent(innertube::USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            // Быстрая отдача потока: Nagle на исходящих соединениях к CDN
+            // добавляет задержку на каждый кусок конвейера, а долгий пул
+            // соединений экономит рукопожатия TLS между диапазонами.
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(24);
         // YouTube is unreachable from some networks; a proxy fixes both the
         // API calls and the audio CDN.
         if let Some(proxy) = proxy.filter(|proxy| !proxy.trim().is_empty()) {
@@ -72,6 +96,7 @@ impl YtmState {
             client: builder.build()?,
             resolved: Mutex::new(HashMap::new()),
             downloading: Arc::new(Mutex::new(HashSet::new())),
+            covers: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -85,6 +110,13 @@ pub fn video_id(id: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     valid.then_some(video_id)
+}
+
+/// Стабильный id виртуального альбома жанра: хэш названия жанра.
+pub fn genre_album_id(genre: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(genre.to_lowercase());
+    format!("{GENRE_PREFIX}{}", hex::encode(&hasher.finalize()[..5]))
 }
 
 fn content_type(ext: &str) -> &'static str {
@@ -219,6 +251,16 @@ pub enum Listing {
     Liked,
 }
 
+/// Строка теневой БД: трек плюс поля, которые знает только полная карточка
+/// (год и номер трека — со страницы альбома, жанр — из подборок).
+#[derive(Debug, Clone)]
+pub struct ShadowTrack {
+    pub song: Song,
+    pub year: Option<i64>,
+    pub track_number: Option<i64>,
+    pub genre: String,
+}
+
 pub async fn list(
     state: &YtmState,
     db: &SqlitePool,
@@ -235,25 +277,57 @@ pub async fn list(
             // уже видел (поиски, лайки, радио, рекомендации), находится даже
             // когда YouTube отвечает медленно. Живой поиск добавляет свежее
             // поверх, без дублей.
-            let mut songs = shadow_songs(db, &query, limit).await?;
+            let mut shadow = shadow_songs(db, &query, limit).await?;
             let live = innertube::search(&state.client, &cookies, &query, limit).await?;
             for song in live {
-                if !songs
+                if !shadow
                     .iter()
-                    .any(|existing| existing.video_id == song.video_id)
+                    .any(|existing| existing.song.video_id == song.video_id)
                 {
-                    songs.push(song);
+                    shadow.push(ShadowTrack {
+                        year: None,
+                        track_number: None,
+                        genre: String::new(),
+                        song,
+                    });
                 }
             }
-            songs
+            shadow
         }
-        Listing::Liked => innertube::liked(&state.client, &cookies, limit).await?,
+        Listing::Liked => innertube::liked(&state.client, &cookies, limit)
+            .await?
+            .into_iter()
+            .map(|song| ShadowTrack {
+                year: None,
+                track_number: None,
+                genre: String::new(),
+                song,
+            })
+            .collect(),
     };
-    remember(db, &songs).await?;
-    Ok(Some(songs.iter().map(song_json).collect()))
+    remember(db, &songs.iter().map(|t| &t.song).collect::<Vec<_>>()).await?;
+    Ok(Some(
+        songs
+            .iter()
+            .map(|track| {
+                track_json_rich(
+                    &track.song.video_id,
+                    &track.song.title,
+                    &track.song.artist,
+                    &track.song.album,
+                    track.year,
+                    track.track_number,
+                    &track.genre,
+                    track.song.duration_secs * 1000,
+                    false,
+                    0,
+                )
+            })
+            .collect(),
+    ))
 }
 
-/// `%запрос%` для LIKE с ESCAPE '\': экранируем сам бэкслеш, затем % и _.
+/// `%запрос%` для LIKE с ESCAPE '\\': экранируем сам бэкслеш, затем % и _.
 fn like_pattern(query: &str) -> String {
     let escaped = query
         .replace('\\', "\\\\")
@@ -262,39 +336,49 @@ fn like_pattern(query: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// Строки теневой БД в форме `Song`. Сначала совпадения по префиксу названия,
+/// Строки теневой БД. Сначала совпадения по префиксу названия,
 /// дальше по алфавиту — порядок предсказуем и не зависит от времени запроса.
-async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<Song>> {
+async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<ShadowTrack>> {
     let pattern = like_pattern(query);
     let prefix = pattern.trim_start_matches('%').to_string();
-    let rows: Vec<(String, String, String, String, i64, String)> = sqlx::query_as(
-        "SELECT video_id, title, artist, album, duration_ms, thumbnail
-         FROM ytm_tracks
-         WHERE title LIKE ? ESCAPE '\\'
-            OR artist LIKE ? ESCAPE '\\'
-            OR album LIKE ? ESCAPE '\\'
-         ORDER BY CASE WHEN title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
-                  title COLLATE NOCASE
-         LIMIT ?",
-    )
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(&prefix)
-    .bind(limit as i64)
-    .fetch_all(db)
-    .await?;
+    let rows: Vec<(String, String, String, String, i64, String, Option<i64>, Option<i64>, String)> =
+        sqlx::query_as(
+            "SELECT video_id, title, artist, album, duration_ms, thumbnail,
+                    year, track_number, COALESCE(genre, '')
+             FROM ytm_tracks
+             WHERE title LIKE ? ESCAPE '\\'
+                OR artist LIKE ? ESCAPE '\\'
+                OR album LIKE ? ESCAPE '\\'
+             ORDER BY CASE WHEN title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
+                      title COLLATE NOCASE
+             LIMIT ?",
+        )
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&prefix)
+        .bind(limit as i64)
+        .fetch_all(db)
+        .await?;
 
     Ok(rows
         .into_iter()
         .map(
-            |(video_id, title, artist, album, duration_ms, thumbnail)| Song {
-                video_id,
-                title,
-                artist,
-                album,
-                duration_secs: duration_ms / 1000,
-                thumbnail,
+            |(video_id, title, artist, album, duration_ms, thumbnail, year, track_number, genre)| {
+                ShadowTrack {
+                    song: Song {
+                        video_id,
+                        title,
+                        artist,
+                        album,
+                        album_id: None,
+                        duration_secs: duration_ms / 1000,
+                        thumbnail,
+                    },
+                    year,
+                    track_number,
+                    genre,
+                }
             },
         )
         .collect())
@@ -309,7 +393,7 @@ pub async fn search_shadow(
     query: &str,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let songs = shadow_songs(db, query, limit).await?;
+    let tracks = shadow_songs(db, query, limit).await?;
     let starred: HashSet<String> = match user_id {
         Some(user_id) => sqlx::query_scalar(
             "SELECT item_id FROM stars
@@ -322,16 +406,19 @@ pub async fn search_shadow(
         .collect(),
         None => HashSet::new(),
     };
-    Ok(songs
+    Ok(tracks
         .iter()
-        .map(|song| {
-            let id = format!("{ID_PREFIX}{}", song.video_id);
-            track_json(
-                &song.video_id,
-                &song.title,
-                &song.artist,
-                &song.album,
-                song.duration_secs * 1000,
+        .map(|track| {
+            let id = format!("{ID_PREFIX}{}", track.song.video_id);
+            track_json_rich(
+                &track.song.video_id,
+                &track.song.title,
+                &track.song.artist,
+                &track.song.album,
+                track.year,
+                track.track_number,
+                &track.genre,
+                track.song.duration_secs * 1000,
                 starred.contains(&id),
                 0,
             )
@@ -350,7 +437,7 @@ pub async fn search_global(
     limit: usize,
 ) -> Result<Vec<Value>> {
     let songs = innertube::search(&state.client, &[], query, limit).await?;
-    remember(db, &songs).await?;
+    remember(db, &songs.iter().collect::<Vec<_>>()).await?;
     Ok(songs.iter().map(song_json).collect())
 }
 
@@ -363,7 +450,10 @@ pub async fn search_global(
 /// страницы. Парсинг лишь заполняет пустые значения и заменяет
 /// плейсхолдер-артиста «YouTube Music» (радио и загруженные видео без
 /// страницы артиста); название, длительность и обложка обновляются как раньше.
-async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
+/// Знак `album_id` (browseId альбома) параллельно кладётся в `ytm_albums`:
+/// с ним виртуальный альбом можно достроить до полной страницы
+/// (год, номера треков) запросом `browse`.
+async fn remember(db: &SqlitePool, songs: &[&Song]) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let mut tx = db.begin().await?;
     for song in songs {
@@ -398,6 +488,110 @@ async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
         .bind(ARTIST_NAME)
         .execute(&mut *tx)
         .await?;
+
+        // Связь «пара артист • альбом» -> browseId страницы альбома. Приходит
+        // только из поиска; до полной загрузки страницы альбома год и
+        // номера треков неизвестны (fetched_at = 0).
+        if let (Some(browse_id), false) = (song.album_id.as_deref(), song.album.is_empty()) {
+            let album_hash = album_id_for(&song.artist, &song.album);
+            sqlx::query(
+                "INSERT INTO ytm_albums (album_hash, browse_id, title, artist, year, thumbnail, track_count, duration_ms, genre, fetched_at)
+                 VALUES (?, ?, ?, ?, NULL, ?, 0, 0, '', 0)
+                 ON CONFLICT (album_hash) DO UPDATE SET
+                    browse_id = CASE WHEN ytm_albums.browse_id = '' THEN excluded.browse_id
+                                     ELSE ytm_albums.browse_id END,
+                    thumbnail = CASE WHEN ytm_albums.thumbnail = '' THEN excluded.thumbnail
+                                     ELSE ytm_albums.thumbnail END",
+            )
+            .bind(&album_hash)
+            .bind(browse_id)
+            .bind(&song.album)
+            .bind(&song.artist)
+            .bind(&song.thumbnail)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Полная страница альбома: закреплённые правила помнят первый артист/альбом,
+/// но год, номер трека и обложка альбома достраиваются к тем, что ещё пусты.
+/// Жанр со страницы альбома не приходит — жанры заполняются подборками.
+pub async fn remember_album(db: &SqlitePool, album: &innertube::Album) -> Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    let album_hash = album_id_for(&album.artist, &album.title);
+    let total_ms: i64 = album
+        .tracks
+        .iter()
+        .map(|track| track.duration_secs * 1000)
+        .sum();
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "INSERT INTO ytm_albums (album_hash, browse_id, title, artist, year, thumbnail, track_count, duration_ms, genre, fetched_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+         ON CONFLICT (album_hash) DO UPDATE SET
+            browse_id = excluded.browse_id,
+            title = excluded.title,
+            artist = excluded.artist,
+            year = COALESCE(excluded.year, ytm_albums.year),
+            thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail
+                             ELSE ytm_albums.thumbnail END,
+            track_count = excluded.track_count,
+            duration_ms = excluded.duration_ms,
+            fetched_at = excluded.fetched_at",
+    )
+    .bind(&album_hash)
+    .bind(&album.browse_id)
+    .bind(&album.title)
+    .bind(&album.artist)
+    .bind(album.year)
+    .bind(&album.thumbnail)
+    .bind(album.tracks.len() as i64)
+    .bind(total_ms)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    for track in &album.tracks {
+        let artist = if track.artist.is_empty() {
+            &album.artist
+        } else {
+            &track.artist
+        };
+        sqlx::query(
+            "INSERT INTO ytm_tracks (video_id, title, artist, album, duration_ms, thumbnail, created_at, last_used_at, year, track_number)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (video_id) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE ytm_tracks.title END,
+                artist = CASE
+                    WHEN ytm_tracks.artist != '' AND ytm_tracks.artist != ? THEN ytm_tracks.artist
+                    WHEN excluded.artist != '' AND excluded.artist != ? THEN excluded.artist
+                    ELSE ytm_tracks.artist END,
+                album = CASE WHEN ytm_tracks.album != '' THEN ytm_tracks.album
+                             ELSE excluded.album END,
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
+                                   ELSE ytm_tracks.duration_ms END,
+                thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail
+                                 ELSE ytm_tracks.thumbnail END,
+                year = COALESCE(ytm_tracks.year, excluded.year),
+                track_number = COALESCE(ytm_tracks.track_number, excluded.track_number)",
+        )
+        .bind(&track.video_id)
+        .bind(&track.title)
+        .bind(artist)
+        .bind(&album.title)
+        .bind(track.duration_secs * 1000)
+        .bind(&album.thumbnail)
+        .bind(now)
+        .bind(now)
+        .bind(album.year)
+        .bind(track.track_number)
+        .bind(ARTIST_NAME)
+        .bind(ARTIST_NAME)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(())
@@ -420,7 +614,7 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
         return Ok(None);
     };
     let remote = innertube::liked(&state.client, &cookies, 500).await?;
-    remember(db, &remote).await?;
+    remember(db, &remote.iter().collect::<Vec<_>>()).await?;
 
     let remote_ids: HashSet<&str> = remote.iter().map(|song| song.video_id.as_str()).collect();
     let starred: Vec<String> = sqlx::query_scalar(
@@ -548,6 +742,35 @@ pub fn track_json(
     starred: bool,
     created: i64,
 ) -> Value {
+    track_json_rich(
+        video_id,
+        title,
+        artist,
+        album,
+        None,
+        None,
+        "",
+        duration_ms,
+        starred,
+        created,
+    )
+}
+
+/// Полная форма трека: с годом, номером и жанром, когда они известны
+/// (страницы альбомов и жанровые подборки заполняют их в теневой БД).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track_json_rich(
+    video_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    year: Option<i64>,
+    track_number: Option<i64>,
+    genre: &str,
+    duration_ms: i64,
+    starred: bool,
+    created: i64,
+) -> Value {
     let id = format!("{ID_PREFIX}{video_id}");
     let album_id = album_id_for(artist, album);
     json!({
@@ -561,6 +784,9 @@ pub fn track_json(
         "artistId": ARTIST_ID,
         "coverArt": id,
         "duration": duration_ms / 1000,
+        "track": track_number,
+        "year": year,
+        "genre": if genre.is_empty() { Value::Null } else { json!(genre) },
         "suffix": "m4a",
         "contentType": "audio/mp4",
         "isVideo": false,
@@ -599,21 +825,27 @@ fn song_json(song: &Song) -> Value {
 
 /// Трек из теневой БД в форме Subsonic; `starred` приходит из таблицы звёзд.
 fn db_track_json(
-    (video_id, title, artist, album, duration_ms, created): &(
+    (video_id, title, artist, album, duration_ms, created, year, track_number, genre): &(
         String,
         String,
         String,
         String,
         i64,
         i64,
+        Option<i64>,
+        Option<i64>,
+        String,
     ),
     starred: bool,
 ) -> Value {
-    track_json(
+    track_json_rich(
         video_id,
         title,
         artist,
         album,
+        *year,
+        *track_number,
+        genre,
         *duration_ms,
         starred,
         *created,
@@ -626,6 +858,9 @@ pub struct TrackMeta {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub year: Option<i64>,
+    pub track_number: Option<i64>,
+    pub genre: String,
     pub duration_ms: i64,
     thumbnail: String,
     pub created_at: i64,
@@ -633,8 +868,19 @@ pub struct TrackMeta {
 
 /// Метаданные из теневой БД (общие для всех профилей).
 pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
-    let row: Option<(String, String, String, i64, String, i64)> = sqlx::query_as(
-        "SELECT title, artist, album, duration_ms, thumbnail, created_at
+    let row: Option<(
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        String,
+        i64,
+        String,
+        i64,
+    )> = sqlx::query_as(
+        "SELECT title, artist, album, year, track_number, COALESCE(genre, ''),
+                duration_ms, thumbnail, created_at
          FROM ytm_tracks WHERE video_id = ?",
     )
     .bind(video_id)
@@ -642,14 +888,29 @@ pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
     .await
     .ok()?;
     row.map(
-        |(title, artist, album, duration_ms, thumbnail, created_at)| TrackMeta {
-            video_id: video_id.to_string(),
+        |(
             title,
             artist,
             album,
+            year,
+            track_number,
+            genre,
             duration_ms,
             thumbnail,
             created_at,
+        )| {
+            TrackMeta {
+                video_id: video_id.to_string(),
+                title,
+                artist,
+                album,
+                year,
+                track_number,
+                genre,
+                duration_ms,
+                thumbnail,
+                created_at,
+            }
         },
     )
 }
@@ -682,7 +943,7 @@ pub async fn ensure_meta(
     // Cookies не обязательны: публичные треки резолвятся анонимно.
     let cookies = load_cookies(db, user_id).await?.unwrap_or_default();
     let song = innertube::song_meta(&state.client, &cookies, video_id).await?;
-    remember(db, &[song]).await?;
+    remember(db, &[&song]).await?;
     track_meta(db, video_id)
         .await
         .ok_or_else(|| anyhow!("meta vanished"))
@@ -701,15 +962,18 @@ pub struct YtmAlbum {
     pub track_count: i64,
     pub duration_ms: i64,
     pub created_at: i64,
+    pub year: Option<i64>,
+    pub genre: String,
 }
 
 /// Альбомы, собранные из теневой БД: группировка по паре «артист • альбом».
 /// Треки без альбома попадают в общий раздел «Синглы и видео».
 pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
-    let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(String, String, i64, i64, i64, Option<i64>, String)> = sqlx::query_as(
         "SELECT artist,
                 CASE WHEN album = '' THEN ? ELSE album END AS album_title,
-                COUNT(*), SUM(duration_ms), MIN(created_at)
+                COUNT(*), SUM(duration_ms), MIN(created_at),
+                MAX(year), MAX(COALESCE(genre, ''))
          FROM ytm_tracks GROUP BY artist, album_title",
     )
     .bind(NO_ALBUM)
@@ -718,14 +982,18 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
 
     let mut albums: Vec<YtmAlbum> = rows
         .into_iter()
-        .map(|(artist, album, count, duration_ms, created)| YtmAlbum {
-            id: album_id_for(&artist, &album),
-            album,
-            artist,
-            track_count: count,
-            duration_ms,
-            created_at: created,
-        })
+        .map(
+            |(artist, album, count, duration_ms, created, year, genre)| YtmAlbum {
+                id: album_id_for(&artist, &album),
+                album,
+                artist,
+                track_count: count,
+                duration_ms,
+                created_at: created,
+                year,
+                genre,
+            },
+        )
         .collect();
     // Без регистрозависимости «ok computer» и «OK Computer» разлетелись бы по
     // разным местам списка; внутри одного названия — по артисту.
@@ -756,7 +1024,8 @@ async fn album_cover(db: &SqlitePool, artist: &str, album: &str) -> Option<Strin
 }
 
 /// Треки виртуального альбома (артист + название альбома) для конкретного
-/// профиля — звёзды личные, метаданные общие.
+/// профиля — звёзды личные, метаданные общие. Порядок — по номеру трека,
+/// когда он известен со страницы альбома, иначе по названию.
 pub async fn album_tracks(
     db: &SqlitePool,
     user_id: &str,
@@ -772,21 +1041,22 @@ pub async fn album_tracks(
             .into_iter()
             .collect();
 
-    let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
-        "SELECT video_id, title, artist,
-                CASE WHEN album = '' THEN ? ELSE album END AS album_title,
-                duration_ms, created_at
-         FROM ytm_tracks
-         WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))
-         ORDER BY title COLLATE NOCASE",
-    )
-    .bind(NO_ALBUM)
-    .bind(artist)
-    .bind(album)
-    .bind(album)
-    .bind(NO_ALBUM)
-    .fetch_all(db)
-    .await?;
+    let rows: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<i64>, String)> =
+        sqlx::query_as(
+            "SELECT video_id, title, artist,
+                    CASE WHEN album = '' THEN ? ELSE album END AS album_title,
+                    duration_ms, created_at, year, track_number, COALESCE(genre, '')
+             FROM ytm_tracks
+             WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))
+             ORDER BY COALESCE(track_number, 9999), title COLLATE NOCASE",
+        )
+        .bind(NO_ALBUM)
+        .bind(artist)
+        .bind(album)
+        .bind(album)
+        .bind(NO_ALBUM)
+        .fetch_all(db)
+        .await?;
 
     Ok(rows
         .iter()
@@ -806,6 +1076,304 @@ pub async fn album_by_id(db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
         .find(|album| album.id == album_id)
 }
 
+/// Полная карточка альбома для getAlbum: кэш теневой БД, при устаревании —
+/// живой `browse` страницы альбома (год, номера треков, обложка альбома).
+/// `None` — альбом не найден вовсе; при ошибке сети отдаём что есть в БД.
+pub async fn album_details(
+    state: &YtmState,
+    db: &SqlitePool,
+    user_id: &str,
+    album_hash: &str,
+) -> Option<Value> {
+    let Some((browse_id, title, artist, year, _thumbnail, track_count, duration_ms, fetched_at, genre)) =
+        sqlx::query_as::<_, (String, String, String, Option<i64>, String, i64, i64, i64, String)>(
+            "SELECT browse_id, title, artist, year, thumbnail,
+                    track_count, duration_ms, fetched_at, COALESCE(genre, '')
+             FROM ytm_albums WHERE album_hash = ?",
+        )
+        .bind(album_hash)
+        .fetch_optional(db)
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+
+    // Страница альбома берётся из сети не чаще раза в сутки; всё остальное
+    // время — мгновенный ответ из теневой БД.
+    let fresh = chrono::Utc::now().timestamp() - fetched_at < 86_400;
+    let have = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM ytm_tracks WHERE artist = ? AND album = ?",
+    )
+    .bind(&artist)
+    .bind(&title)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0);
+    if !fresh && !browse_id.is_empty() {
+        let cookies = load_cookies(db, user_id).await.ok().flatten().unwrap_or_default();
+        match innertube::album(&state.client, &cookies, &browse_id).await {
+            Ok(album) => {
+                if let Err(error) = remember_album(db, &album).await {
+                    tracing::debug!("YouTube Music album save failed for {browse_id}: {error:#}");
+                }
+            }
+            Err(error) => {
+                tracing::debug!("YouTube Music album fetch failed for {browse_id}: {error:#}")
+            }
+        }
+    }
+
+    let songs = album_tracks(db, user_id, &artist, &title)
+        .await
+        .unwrap_or_default();
+    let (db_count, db_duration_ms): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0)
+         FROM ytm_tracks WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))",
+    )
+    .bind(&artist)
+    .bind(&title)
+    .bind(&title)
+    .bind(NO_ALBUM)
+    .fetch_one(db)
+    .await
+    .unwrap_or((0, 0));
+    let _ = have;
+
+    Some(json!({
+        "id": album_hash,
+        "name": title,
+        "artist": artist,
+        "artistId": ARTIST_ID,
+        "coverArt": album_hash,
+        "songCount": db_count.max(track_count),
+        "duration": db_duration_ms.max(duration_ms) / 1000,
+        "year": year,
+        "genre": if genre.is_empty() { Value::Null } else { json!(genre) },
+        "created": chrono::DateTime::from_timestamp(fetched_at, 0)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        "playCount": 0,
+        "song": songs,
+    }))
+}
+
+/// Виртуальный альбом жанра: все треки теневой БД с этим жанром. Пустой
+/// жанр можно досыпать из YouTube: подборки категории запоминаются с жанром.
+pub async fn genre_album(
+    state: &YtmState,
+    db: &SqlitePool,
+    user_id: &str,
+    album_id: &str,
+) -> Option<Value> {
+    let genres: Vec<(String, String)> = sqlx::query_as(
+        "SELECT mood_id, title FROM ytm_genres ORDER BY title COLLATE NOCASE",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let (mood_id, genre) = genres
+        .into_iter()
+        .find(|(_, title)| genre_album_id(title) == album_id)?;
+
+    let (count, _duration_ms): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0)
+         FROM ytm_tracks WHERE genre = ?",
+    )
+    .bind(&genre)
+    .fetch_one(db)
+    .await
+    .unwrap_or((0, 0));
+    if count == 0 {
+        // Жанр ещё не наполнялся — один живой проход по подборкам категории.
+        let _ = fill_genre(state, db, user_id, &mood_id, &genre).await;
+    }
+    let songs = genre_tracks(db, user_id, &genre).await;
+    let (count, duration_ms): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0)
+         FROM ytm_tracks WHERE genre = ?",
+    )
+    .bind(&genre)
+    .fetch_one(db)
+    .await
+    .unwrap_or((0, 0));
+    if count == 0 {
+        return None;
+    }
+    let now = chrono::Utc::now().timestamp();
+    Some(json!({
+        "id": album_id,
+        "name": genre,
+        "artist": ARTIST_NAME,
+        "artistId": ARTIST_ID,
+        "coverArt": album_id,
+        "songCount": count,
+        "duration": duration_ms / 1000,
+        "created": chrono::DateTime::from_timestamp(now, 0)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        "playCount": 0,
+        "song": songs,
+    }))
+}
+
+/// Краткая запись альбома жанра для getAlbumList?type=byGenre.
+pub async fn genre_album_entry(db: &SqlitePool, genre: &str) -> Option<Value> {
+    let known: (String,) = sqlx::query_as::<_, (String,)>(
+        "SELECT title FROM ytm_genres WHERE title = ? COLLATE NOCASE",
+    )
+    .bind(genre)
+    .fetch_optional(db)
+    .await
+    .ok()??;
+    let title = known.0;
+    let (count, duration_ms): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0)
+         FROM ytm_tracks WHERE genre = ?",
+    )
+    .bind(&title)
+    .fetch_one(db)
+    .await
+    .unwrap_or((0, 0));
+    if count == 0 {
+        return None;
+    }
+    Some(album_json_entry(
+        &genre_album_id(&title),
+        &title,
+        count,
+        duration_ms,
+    ))
+}
+
+/// Треки жанра в форме Subsonic со звёздами профиля.
+async fn genre_tracks(db: &SqlitePool, user_id: &str, genre: &str) -> Vec<Value> {
+    let star_ids: HashSet<String> =
+        sqlx::query_scalar("SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track'")
+            .bind(user_id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let rows: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<i64>, String)> =
+        sqlx::query_as(
+            "SELECT video_id, title, artist,
+                    CASE WHEN album = '' THEN ? ELSE album END AS album_title,
+                    duration_ms, created_at, year, track_number, COALESCE(genre, '')
+             FROM ytm_tracks
+             WHERE genre = ?
+             ORDER BY artist COLLATE NOCASE, COALESCE(year, 9999), title COLLATE NOCASE",
+        )
+        .bind(NO_ALBUM)
+        .bind(genre)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    rows.iter()
+        .map(|row| {
+            let id = format!("{ID_PREFIX}{}", row.0);
+            db_track_json(row, star_ids.contains(&id))
+        })
+        .collect()
+}
+
+/// Кэш категорий жив дольше суток.
+pub async fn moods_fresh(db: &SqlitePool) -> bool {
+    let max: Option<i64> = sqlx::query_scalar("SELECT MAX(fetched_at) FROM ytm_genres")
+        .fetch_one(db)
+        .await
+        .ok()
+        .flatten();
+    max.is_some_and(|at| chrono::Utc::now().timestamp() - at < 86_400)
+}
+
+/// Обновить каталог «Настроений и жанров» (анонимный browse — cookies не
+/// нужны). Вызывается в фоне, когда кэш устарел.
+pub async fn refresh_moods(state: &YtmState, db: &SqlitePool) -> Result<()> {
+    let moods = innertube::moods(&state.client, &[]).await?;
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = db.begin().await?;
+    for mood in &moods {
+        sqlx::query(
+            "INSERT INTO ytm_genres (mood_id, title, fetched_at) VALUES (?, ?, ?)
+             ON CONFLICT (mood_id) DO UPDATE SET
+                title = excluded.title, fetched_at = excluded.fetched_at",
+        )
+        .bind(&mood.browse_id)
+        .bind(&mood.title)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Наполнить жанр треками: пара подборок категории запоминается в теневую БД
+/// с тегом жанра. После этого getGenres/byGenre показывают треки без сети.
+pub async fn fill_genre(
+    state: &YtmState,
+    db: &SqlitePool,
+    user_id: &str,
+    mood_browse_id: &str,
+    genre: &str,
+) -> Result<usize> {
+    const PLAYLISTS: usize = 2;
+    const TRACKS_PER_PLAYLIST: usize = 100;
+    let cookies = load_cookies(db, user_id).await?.unwrap_or_default();
+    let playlists = innertube::mood_playlists(&state.client, &cookies, mood_browse_id).await?;
+    let mut total = 0;
+    let mut seen = HashSet::new();
+    for playlist in playlists.iter().take(PLAYLISTS) {
+        let (_, songs) = match innertube::playlist(
+            &state.client,
+            &cookies,
+            &playlist.playlist_id,
+            TRACKS_PER_PLAYLIST,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::debug!("YouTube Music playlist {} failed: {error:#}", playlist.playlist_id);
+                continue;
+            }
+        };
+        remember(db, &songs.iter().collect::<Vec<_>>()).await?;
+        for song in &songs {
+            if seen.insert(song.video_id.clone()) {
+                sqlx::query(
+                    "UPDATE ytm_tracks SET genre = ?
+                     WHERE video_id = ? AND (genre IS NULL OR genre = '')",
+                )
+                .bind(genre)
+                .bind(&song.video_id)
+                .execute(db)
+                .await
+                .ok();
+                total += 1;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Краткая форма альбома для списков (getAlbumList/search3).
+pub(crate) fn album_json_entry(id: &str, name: &str, count: i64, duration_ms: i64) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "artist": ARTIST_NAME,
+        "artistId": ARTIST_ID,
+        "coverArt": id,
+        "songCount": count,
+        "duration": duration_ms / 1000,
+        "created": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        "playCount": 0,
+        "album": name,
+    })
+}
+
 /// Радио YouTube Music от трека: очередь похожих песен, метаданные сразу
 /// пишутся в теневую БД, чтобы стрим работал без повторных запросов.
 pub async fn radio(
@@ -817,7 +1385,7 @@ pub async fn radio(
 ) -> Result<Vec<Value>> {
     let cookies = load_cookies(db, user_id).await?.unwrap_or_default();
     let songs = innertube::radio(&state.client, &cookies, video_id, limit).await?;
-    remember(db, &songs).await?;
+    remember(db, &songs.iter().collect::<Vec<_>>()).await?;
     Ok(songs.iter().map(song_json).collect())
 }
 
@@ -825,17 +1393,34 @@ pub async fn radio(
 // Covers
 // ---------------------------------------------------------------------------
 
+/// Обложка трека нужного размера. Google отдаёт квадрат любого размера по
+/// scale-суффиксу URL — без пересжатия на сервере. Ответ кэшируется в памяти
+/// (TTL 12 ч, не более COVER_CACHE_LIMIT записей), помечается ETag и
+/// долгим Cache-Control: гриды OpenSubsonic клиентов перестают бить
+/// по CDN на каждую отрисовку, а повторные запросы отдаются за микросекунды
+/// или отбиваются 304 Not Modified.
 pub async fn serve_cover(
     state: &YtmState,
     db: &SqlitePool,
     user_id: &str,
     video_id: &str,
+    size: Option<u32>,
+    if_none_match: Option<&str>,
 ) -> Response {
-    // Live-fallback: трека нет в теневой БД — достаём метаданные вживую.
     let Some(meta) = ensure_meta(state, db, user_id, video_id).await.ok() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(url) = reqwest::Url::parse(&meta.thumbnail) else {
+    let requested = size.unwrap_or(544).clamp(32, 544);
+    let cache_key = (video_id.to_string(), requested);
+
+    if let Some(cached) = state.covers.lock().await.get(&cache_key) {
+        if cached.at.elapsed() < COVER_TTL {
+            return cover_response(cached.clone(), if_none_match);
+        }
+    }
+
+    let url_str = thumbnail_at_size(&meta.thumbnail, requested);
+    let Ok(url) = reqwest::Url::parse(&url_str) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Only fetch image CDNs: the URL comes from YouTube's response, and this
@@ -859,19 +1444,80 @@ pub async fn serve_cover(
                 .unwrap_or("image/jpeg")
                 .to_string();
             match response.bytes().await {
-                Ok(bytes) => (
-                    [
-                        (header::CONTENT_TYPE, content_type),
-                        (header::CACHE_CONTROL, "private, max-age=604800".to_string()),
-                    ],
-                    bytes,
-                )
-                    .into_response(),
+                Ok(bytes) => {
+                    let mut hasher = Sha1::new();
+                    hasher.update(&bytes);
+                    let etag = format!("\"{}\"", hex::encode(hasher.finalize()));
+                    let cached = CachedCover {
+                        content_type,
+                        bytes,
+                        etag: etag.clone(),
+                        at: Instant::now(),
+                    };
+                    let mut covers = state.covers.lock().await;
+                    if covers.len() >= COVER_CACHE_LIMIT {
+                        if let Some(oldest) = covers
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.at)
+                            .map(|(key, _)| key.clone())
+                        {
+                            covers.remove(&oldest);
+                        }
+                    }
+                    covers.insert(cache_key, cached.clone());
+                    drop(covers);
+                    cover_response(cached, if_none_match)
+                }
                 Err(_) => StatusCode::BAD_GATEWAY.into_response(),
             }
         }
         _ => StatusCode::BAD_GATEWAY.into_response(),
     }
+}
+
+/// Ответ с обложкой: ETag/If-None-Match -> 304, иначе байты с долгим кэшем.
+fn cover_response(cached: CachedCover, if_none_match: Option<&str>) -> Response {
+    let not_modified = if_none_match
+        .map(|incoming| normalize_etag(incoming) == normalize_etag(&cached.etag))
+        .unwrap_or(false);
+    let builder = Response::builder()
+        .header(header::CONTENT_TYPE, cached.content_type)
+        .header(header::CACHE_CONTROL, "public, max-age=1209600")
+        .header(header::ETAG, cached.etag);
+    if not_modified {
+        builder
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        builder
+            .status(StatusCode::OK)
+            .body(Body::from(cached.bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
+
+/// «W/\"abc\"» и «\"abc\"» — одно и то же: снимаем weak-префикс и кавычки.
+pub(crate) fn normalize_etag(value: &str) -> String {
+    value
+        .trim()
+        .trim_start_matches("W/")
+        .trim_matches('"')
+        .to_string()
+}
+
+/// Пересобрать scale-суффикс googleusercontent под запрошенный размер:
+/// клиент просит миниатюры 64–300 px, а скачивать 544 px на каждую ячейку
+/// сетки — лишние мегабайты и тормоза.
+fn thumbnail_at_size(url: &str, size: u32) -> String {
+    if url.contains("googleusercontent.com") {
+        if let Some((base, tail)) = url.rsplit_once('=') {
+            if tail.starts_with('w') || tail.starts_with('s') {
+                return format!("{base}=w{size}-h{size}-l90-rj");
+            }
+        }
+    }
+    url.to_string()
 }
 
 /// Обложка виртуального альбома: id вида `ytm-album-…` — берём обложку
@@ -881,6 +1527,8 @@ pub async fn serve_album_cover(
     db: &SqlitePool,
     user_id: &str,
     album_id: &str,
+    size: Option<u32>,
+    if_none_match: Option<&str>,
 ) -> Response {
     let Some(album) = album_by_id(db, album_id).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -888,7 +1536,7 @@ pub async fn serve_album_cover(
     let Some(video_id) = album_cover(db, &album.artist, &album.album).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    serve_cover(state, db, user_id, &video_id).await
+    serve_cover(state, db, user_id, &video_id, size, if_none_match).await
 }
 
 // ---------------------------------------------------------------------------
@@ -929,7 +1577,7 @@ pub async fn serve_stream(
                 .unwrap_or_default();
             match innertube::song_meta(&client, &cookies, &video_id).await {
                 Ok(song) => {
-                    if let Err(error) = remember(&db, &[song]).await {
+                    if let Err(error) = remember(&db, &[&song]).await {
                         tracing::debug!("YouTube Music meta save failed for {video_id}: {error:#}");
                     }
                 }
@@ -1559,6 +2207,19 @@ mod tests {
         assert_eq!(video_id(&id), None);
     }
 
+    /// Конструктор Song для тестов теневой БД.
+    fn test_song(id: &str, title: &str, artist: &str, album: &str) -> Song {
+        Song {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            album_id: None,
+            duration_secs: 200,
+            thumbnail: String::new(),
+        }
+    }
+
     #[tokio::test]
     async fn shadow_db_remember_and_meta_roundtrip() {
         let db = crate::db::test_pool().await;
@@ -1567,17 +2228,20 @@ mod tests {
             title: "Gangnam Style".into(),
             artist: "PSY".into(),
             album: "".into(),
+            album_id: None,
             duration_secs: 253,
             thumbnail: "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg".into(),
         }];
-        remember(&db, &songs).await.unwrap();
+        remember(&db, &songs.iter().collect::<Vec<_>>()).await.unwrap();
         // Повторный remember с альбомом не должен затирать пустой альбом… а
         // вот с непустым — должен дополнить метаданные.
         let songs_with_album = vec![Song {
             album: "Psy 6".into(),
             ..songs[0].clone()
         }];
-        remember(&db, &songs_with_album).await.unwrap();
+        remember(&db, &songs_with_album.iter().collect::<Vec<_>>())
+            .await
+            .unwrap();
 
         let meta = track_meta(&db, "9bZkp7q19f0").await.unwrap();
         assert_eq!(meta.title, "Gangnam Style");
@@ -1603,10 +2267,11 @@ mod tests {
             title: "Karma Police".into(),
             artist: "Radiohead".into(),
             album: "OK Computer".into(),
+            album_id: None,
             duration_secs: 261,
             thumbnail: "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg".into(),
         };
-        remember(&db, std::slice::from_ref(&good)).await.unwrap();
+        remember(&db, &[&good]).await.unwrap();
 
         // Радио и загруженные видео приходят с плейсхолдер-артистом, пустым
         // альбомом, нулевой длительностью и без обложки — это не должно
@@ -1618,7 +2283,7 @@ mod tests {
             thumbnail: "".into(),
             ..good
         };
-        remember(&db, &[noisy]).await.unwrap();
+        remember(&db, &[&noisy]).await.unwrap();
 
         let meta = track_meta(&db, "9bZkp7q19f0").await.unwrap();
         assert_eq!(meta.artist, "Radiohead");
@@ -1638,10 +2303,11 @@ mod tests {
             title: "Gangnam Style".into(),
             artist: "PSY".into(),
             album: "Psy 6".into(),
+            album_id: None,
             duration_secs: 253,
             thumbnail: "https://i.ytimg.com/vi/9bZkp7q19f0/maxres.jpg".into(),
         };
-        remember(&db, std::slice::from_ref(&first)).await.unwrap();
+        remember(&db, &[&first]).await.unwrap();
 
         // Повторный парсинг той же страницы (другой путь InnerTube) приносит
         // другие строки: артиста с фичей, другой альбом. Скробблы уходят в
@@ -1655,7 +2321,7 @@ mod tests {
             duration_secs: 254,
             ..first.clone()
         };
-        remember(&db, &[reparsed]).await.unwrap();
+        remember(&db, &[&reparsed]).await.unwrap();
 
         let meta = track_meta(&db, "9bZkp7q19f0").await.unwrap();
         assert_eq!(meta.artist, "PSY");
@@ -1671,13 +2337,14 @@ mod tests {
             title: "Mixed Track".into(),
             artist: ARTIST_NAME.into(),
             album: String::new(),
+            album_id: None,
             duration_secs: 200,
             thumbnail: String::new(),
         };
-        remember(&db, std::slice::from_ref(&radio)).await.unwrap();
+        remember(&db, &[&radio]).await.unwrap();
         remember(
             &db,
-            &[Song {
+            &[&Song {
                 artist: "French 79".into(),
                 album: "Olympic".into(),
                 ..radio.clone()
@@ -1692,7 +2359,7 @@ mod tests {
         // Третий парсинг поверх заполненных значений уже ничего не меняет.
         remember(
             &db,
-            &[Song {
+            &[&Song {
                 artist: "French 79 feat. Sarah Rebecca".into(),
                 album: "Olympic (Deluxe)".into(),
                 ..radio
@@ -1713,19 +2380,18 @@ mod tests {
             title: title.into(),
             artist: artist.into(),
             album: album.into(),
+            album_id: None,
             duration_secs: 200,
             thumbnail: String::new(),
         };
-        remember(
-            &db,
-            &[
-                song("aaaaaaaaaaa", "Reckoner", "Radiohead", "In Rainbows"),
-                song("bbbbbbbbbbb", "Radio Song", "R.E.M.", "Out of Time"),
-                song("ccccccccccc", "Creep", "Radiohead", ""),
-            ],
-        )
-        .await
-        .unwrap();
+        let songs = [
+            song("aaaaaaaaaaa", "Reckoner", "Radiohead", "In Rainbows"),
+            song("bbbbbbbbbbb", "Radio Song", "R.E.M.", "Out of Time"),
+            song("ccccccccccc", "Creep", "Radiohead", ""),
+        ];
+        remember(&db, &songs.iter().collect::<Vec<_>>())
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT OR IGNORE INTO stars (user_id, item_id, item_type, created_at)
              VALUES ('u1', 'ytm-ccccccccccc', 'track', 1)",
@@ -1784,5 +2450,120 @@ mod tests {
         let (to_add_local, to_push) = like_plan(&both, &both);
         assert!(to_add_local.is_empty());
         assert!(to_push.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remember_album_fills_year_track_numbers_and_browse_link() {
+        let db = crate::db::test_pool().await;
+        // Сначала трек попал из радио: без альбома и артиста.
+        let radio_track = test_song("aaaaaaaaaaa", "Airbag", ARTIST_NAME, "");
+        remember(&db, &[&radio_track]).await.unwrap();
+
+        let album = innertube::Album {
+            browse_id: "MPREb_okcomputer".into(),
+            title: "OK Computer".into(),
+            artist: "Radiohead".into(),
+            year: Some(1997),
+            thumbnail: "https://lh3.googleusercontent.com/ok=w544-h544-l90-rj".into(),
+            tracks: vec![
+                innertube::AlbumTrack {
+                    video_id: "aaaaaaaaaaa".into(),
+                    title: "Airbag".into(),
+                    track_number: Some(1),
+                    artist: String::new(),
+                    duration_secs: 284,
+                },
+                innertube::AlbumTrack {
+                    video_id: "bbbbbbbbbbb".into(),
+                    title: "Paranoid Android".into(),
+                    track_number: Some(2),
+                    artist: String::new(),
+                    duration_secs: 383,
+                },
+            ],
+        };
+        remember_album(&db, &album).await.unwrap();
+
+        // Плейсхолдер-артист заменён, год и номер трека заполнены.
+        let meta = track_meta(&db, "aaaaaaaaaaa").await.unwrap();
+        assert_eq!(meta.artist, "Radiohead");
+        assert_eq!(meta.album, "OK Computer");
+        assert_eq!(meta.year, Some(1997));
+        assert_eq!(meta.track_number, Some(1));
+
+        let hash = album_id_for("Radiohead", "OK Computer");
+        let row: Option<(String, String, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT browse_id, title, year, track_count FROM ytm_albums WHERE album_hash = ?",
+        )
+        .bind(&hash)
+        .fetch_optional(&db)
+        .await
+        .unwrap();
+        let (browse_id, title, year, track_count) = row.unwrap();
+        assert_eq!(browse_id, "MPREb_okcomputer");
+        assert_eq!(title, "OK Computer");
+        assert_eq!(year, Some(1997));
+        assert_eq!(track_count, 2);
+
+        // Треки виртуального альбома упорядочены по номеру трека.
+        let tracks = album_tracks(&db, "u", "Radiohead", "OK Computer").await.unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["title"], "Airbag");
+        assert_eq!(tracks[0]["track"], 1);
+        assert_eq!(tracks[1]["year"], 1997);
+    }
+
+    #[tokio::test]
+    async fn remember_binds_album_browse_id_from_search() {
+        let db = crate::db::test_pool().await;
+        let song = Song {
+            album: "In Rainbows".into(),
+            album_id: Some("MPREb_inrainbows".into()),
+            ..test_song("ccccccccccc", "Reckoner", "Radiohead", "x")
+        };
+        remember(&db, &[&song]).await.unwrap();
+        let hash = album_id_for("Radiohead", "In Rainbows");
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT browse_id FROM ytm_albums WHERE album_hash = ?")
+                .bind(&hash)
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+        assert_eq!(row.map(|r| r.0), Some("MPREb_inrainbows".to_string()));
+    }
+
+    #[test]
+    fn genre_album_ids_are_stable() {
+        assert_eq!(genre_album_id("Рок"), genre_album_id("рок"));
+        assert!(genre_album_id("Джаз").starts_with(GENRE_PREFIX));
+        assert_ne!(genre_album_id("Рок"), genre_album_id("Джаз"));
+    }
+
+    #[test]
+    fn thumbnails_resize_by_url_suffix() {
+        assert_eq!(
+            thumbnail_at_size(
+                "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj",
+                128
+            ),
+            "https://lh3.googleusercontent.com/abc=w128-h128-l90-rj"
+        );
+        assert_eq!(
+            thumbnail_at_size("https://lh3.googleusercontent.com/abc=s544", 96),
+            "https://lh3.googleusercontent.com/abc=w96-h96-l90-rj"
+        );
+        // ytimg-ссылки не трогаем: другой формат размеров.
+        assert_eq!(
+            thumbnail_at_size("https://i.ytimg.com/vi/xyz/maxres.jpg", 64),
+            "https://i.ytimg.com/vi/xyz/maxres.jpg"
+        );
+    }
+
+    #[test]
+    fn etags_match_with_weak_and_quotes() {
+        assert_eq!(normalize_etag("W/\"abc\""), "abc");
+        assert_eq!(normalize_etag("\"abc\""), "abc");
+        assert_eq!(normalize_etag("abc"), "abc");
+        assert_ne!(normalize_etag("abc"), "abd");
     }
 }
