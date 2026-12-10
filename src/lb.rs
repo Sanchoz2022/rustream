@@ -114,6 +114,8 @@ impl std::fmt::Display for LbError {
     }
 }
 
+impl std::error::Error for LbError {}
+
 // ---------------------------------------------------------------------------
 // HTTP-клиент
 // ---------------------------------------------------------------------------
@@ -1294,7 +1296,7 @@ mod tests {
         .unwrap();
 
         let config = Config::default();
-        let ytm = crate::ytm::YtmState::new(None).unwrap();
+        let ytm = crate::ytm::YtmState::new(None, None).unwrap();
         let local = LbTrack {
             artist: "Four Tet".into(),
             title: "Two Thousand and Seventeen".into(),

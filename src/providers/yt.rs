@@ -1,0 +1,534 @@
+//! YouTube Music provider implementation with circuit breaker, timeout, and semaphore.
+
+use super::*;
+use crate::ytm::{self, YtmState, TrackMeta, YtmAlbum, YtmArtist};
+use crate::config::Config;
+use crate::scrobble;
+use sqlx::SqlitePool;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tracing::{debug, error, info, warn};
+
+const YT_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
+const YT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const YT_MAX_CONCURRENT: usize = 10;
+const CIRCUIT_THRESHOLD: u32 = 5;
+const CIRCUIT_TIMEOUT_SECS: u64 = 60;
+
+pub struct YtProvider {
+    pub db: SqlitePool,
+    pub ytm: Arc<YtmState>,
+    pub config: Config,
+    circuit: CircuitBreaker,
+    semaphore: Arc<Semaphore>,
+}
+
+impl YtProvider {
+    pub fn new(db: SqlitePool, ytm: Arc<YtmState>, config: Config) -> Self {
+        Self {
+            db,
+            ytm,
+            config,
+            circuit: CircuitBreaker::new(CIRCUIT_THRESHOLD, CIRCUIT_TIMEOUT_SECS),
+            semaphore: Arc::new(Semaphore::new(YT_MAX_CONCURRENT)),
+        }
+    }
+
+    fn make_track_id(&self, video_id: &str) -> String {
+        format!("{}{}", YT_PREFIX, video_id)
+    }
+
+    fn make_album_id(&self, artist: &str, album: &str) -> String {
+        format!("{}{}", YT_PREFIX, ytm::album_id_for(artist, album))
+    }
+
+    fn make_artist_id(&self, artist: &str) -> String {
+        format!("{}{}", YT_PREFIX, ytm::artist_id_for(artist))
+    }
+
+    fn strip_yt_prefix(&self, id: &str) -> Option<String> {
+        // Handle new format: yt:<rest>
+        if let Some(rest) = id.strip_prefix(YT_PREFIX) {
+            return Some(rest.to_string());
+        }
+        // Handle legacy format: ytm-<video_id> or ytm-album-<hash> or ytm-artist-<hash>
+        if let Some(rest) = id.strip_prefix("ytm-") {
+            return Some(rest.to_string());
+        }
+        None
+    }
+
+    async fn execute_with_circuit<T, F, Fut>(&self, f: F) -> ProviderResult<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ProviderResult<T>>,
+    {
+        if self.circuit.is_open().await {
+            return Err(ProviderError::CircuitOpen("YouTube Music circuit breaker open".into()));
+        }
+
+        let _permit = self.semaphore.acquire().await.map_err(|_| ProviderError::Internal("Semaphore closed".into()))?;
+
+        let result = timeout(YT_DEFAULT_TIMEOUT, f()).await;
+
+        match result {
+            Ok(Ok(value)) => {
+                self.circuit.record_success().await;
+                Ok(value)
+            }
+            Ok(Err(e)) => {
+                self.circuit.record_failure().await;
+                Err(e)
+            }
+            Err(_) => {
+                self.circuit.record_failure().await;
+                Err(ProviderError::Timeout("YouTube Music request timed out".into()))
+            }
+        }
+    }
+
+    async fn ensure_meta(&self, video_id: &str, user_id: &str) -> ProviderResult<TrackMeta> {
+        ytm::ensure_meta(&self.ytm, &self.db, user_id, video_id)
+            .await
+            .map_err(|e| ProviderError::Upstream(e.to_string()))
+    }
+
+    fn track_meta_to_track(&self, meta: &TrackMeta, starred: bool) -> Track {
+        Track {
+            id: self.make_track_id(&meta.video_id),
+            title: meta.title.clone(),
+            artist: meta.artist.clone(),
+            artist_id: self.make_artist_id(&meta.artist),
+            album: meta.album.clone(),
+            album_id: self.make_album_id(&meta.artist, &meta.album),
+            duration_secs: meta.duration_ms / 1000,
+            track_number: None,
+            year: meta.year,
+            genre: meta.genre.clone(),
+            cover_art: self.make_track_id(&meta.video_id),
+            content_type: "audio/mp4".to_string(),
+            suffix: "m4a".to_string(),
+            size: None,
+            bitrate: None,
+            is_video: false,
+            source: "ytm".to_string(),
+            created_at: meta.created_at,
+        }
+    }
+
+    fn ytm_album_to_album(&self, album: &YtmAlbum) -> Album {
+        Album {
+            id: self.make_album_id(&album.artist, &album.album),
+            name: album.album.clone(),
+            artist: album.artist.clone(),
+            artist_id: if album.artist_id.is_empty() {
+                self.make_artist_id(YTM_ARTIST_NAME)
+            } else {
+                self.make_artist_id(&album.artist_id)
+            },
+            track_count: album.track_count,
+            duration_secs: album.duration_ms / 1000,
+            year: album.year,
+            genre: album.genre.clone(),
+            cover_art: album.id.clone(),
+            created_at: album.created_at,
+            tracks: vec![],
+        }
+    }
+
+    fn ytm_artist_to_artist(&self, artist: &YtmArtist) -> Artist {
+        Artist {
+            id: self.make_artist_id(&artist.name),
+            name: artist.name.clone(),
+            album_count: 0, // Will be filled by caller
+            cover_art: artist.artist_id.clone(),
+            artist_image_url: if artist.thumbnail.is_empty() { None } else { Some(artist.thumbnail.clone()) },
+            albums: vec![],
+        }
+    }
+}
+
+// We need to import this constant from ytm
+const YTM_ARTIST_NAME: &str = "YouTube Music";
+
+#[async_trait]
+impl Provider for YtProvider {
+    async fn search(&self, query: &str, limit: usize) -> ProviderResult<SearchResult> {
+        if !self.config.ytm_enabled {
+            return Ok(SearchResult { artists: vec![], albums: vec![], tracks: vec![] });
+        }
+
+        let result = self.execute_with_circuit(|| async {
+            let tracks = ytm::search_shadow_songs(&self.db, query, limit)
+                .await
+                .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+
+            let mut search_tracks = Vec::new();
+            for song in tracks {
+                let meta = self.ensure_meta(&song.video_id, "").await?;
+                search_tracks.push(self.track_meta_to_track(&meta, false));
+            }
+
+            Ok(SearchResult {
+                artists: vec![],
+                albums: vec![],
+                tracks: search_tracks,
+            })
+        }).await;
+
+        // On error, return empty result instead of failing (graceful degradation)
+        result.or_else(|e| {
+            warn!("YT search failed: {}", e);
+            Ok(SearchResult { artists: vec![], albums: vec![], tracks: vec![] })
+        })
+    }
+
+    async fn album(&self, id: &str) -> ProviderResult<Album> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+
+        let album_id = self.strip_yt_prefix(id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT album ID: {}", id)))?;
+
+        let ytm_album = self.execute_with_circuit(|| async {
+            ytm::sync_album(&self.ytm, &self.db, &album_id)
+                .await
+                .ok_or_else(|| ProviderError::NotFound("Album not found".into()))
+        }).await?;
+
+        let tracks = ytm::album_tracks_struct(&self.db, "", &ytm_album.artist, &ytm_album.album)
+            .await
+            .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+
+        let mut album = self.ytm_album_to_album(&ytm_album);
+        album.tracks = tracks.into_iter().map(|t| {
+            let meta = TrackMeta {
+                video_id: t.video_id,
+                title: t.title,
+                artist: t.artist,
+                album: t.album,
+                duration_ms: t.duration_secs * 1000,
+                thumbnail: t.thumbnail,
+                created_at: t.created_at,
+                year: t.year,
+                genre: t.genre,
+                track: t.track,
+            };
+            self.track_meta_to_track(&meta, false)
+        }).collect();
+
+        Ok(album)
+    }
+
+    async fn artist(&self, id: &str) -> ProviderResult<Artist> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+
+        let artist_id = self.strip_yt_prefix(id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT artist ID: {}", id)))?;
+
+        let ytm_artist = self.execute_with_circuit(|| async {
+            ytm::sync_artist(&self.ytm, &self.db, &artist_id)
+                .await
+                .ok_or_else(|| ProviderError::NotFound("Artist not found".into()))
+        }).await?;
+
+        let albums = ytm::albums_by_artist(&self.db, &artist_id)
+            .await
+            .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+
+        let mut artist = self.ytm_artist_to_artist(&ytm_artist);
+        artist.album_count = albums.len() as i64;
+        artist.albums = albums.into_iter().map(|a| self.ytm_album_to_album(&a)).collect();
+
+        Ok(artist)
+    }
+
+    async fn track(&self, id: &str) -> ProviderResult<Track> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+
+        let video_id = self.strip_yt_prefix(id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
+
+        let meta = self.ensure_meta(&video_id, "").await?;
+        Ok(self.track_meta_to_track(&meta, false))
+    }
+
+    async fn stream(&self, id: &str, _range: Option<Range>) -> ProviderResult<Response> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+
+        let video_id = self.strip_yt_prefix(id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
+
+        // Use a default user_id for streaming; in practice this should come from the request
+        let user_id = "default";
+
+        self.execute_with_circuit(|| async {
+            ytm::serve_stream(&self.ytm, &self.db, &self.config, user_id, &video_id, &HeaderMap::new())
+                .await
+                .map_err(|e| ProviderError::Upstream(e.to_string()))
+        }).await
+    }
+
+    async fn like(&self, id: &str, user_id: &str, on: bool) -> ProviderResult<()> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+
+        let video_id = self.strip_yt_prefix(id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
+
+        // Ensure metadata exists
+        let meta = self.ensure_meta(&video_id, user_id).await?;
+
+        // Record in local stars table
+        let track_id = self.make_track_id(&video_id);
+        if on {
+            sqlx::query(
+                "INSERT OR IGNORE INTO stars (user_id, item_id, item_type, created_at)
+                 VALUES (?, ?, 'track', ?)"
+            )
+            .bind(user_id)
+            .bind(&track_id)
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&self.db)
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?;
+        } else {
+            sqlx::query("DELETE FROM stars WHERE user_id = ? AND item_id = ? AND item_type = 'track'")
+                .bind(user_id)
+                .bind(&track_id)
+                .execute(&self.db)
+                .await
+                .map_err(|e| ProviderError::Internal(e.to_string()))?;
+        }
+
+        // Queue YT Music like/dislike via outbox
+        crate::scrobble::queue_ytm_like(&self.db, user_id, &video_id, on).await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+
+        let video_id = self.strip_yt_prefix(id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
+
+        // Ensure metadata exists
+        let meta = self.ensure_meta(&video_id, user_id).await?;
+
+        // Record in local plays table
+        let track_id = self.make_track_id(&video_id);
+        sqlx::query(
+            "INSERT INTO plays (user_id, track_id, started_at, ended_at, position_ms, duration_ms, completed, source)
+             VALUES (?, ?, ?, ?, 0, 0, 1, 'subsonic')"
+        )
+        .bind(user_id)
+        .bind(&track_id)
+        .bind(played_at)
+        .bind(played_at)
+        .execute(&self.db)
+        .await
+        .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        // Queue YT Music history and ListenBrainz/Last.fm via outbox
+        crate::scrobble::queue_submission(&self.db, user_id, &track_id, &scrobble::TrackInfo {
+            artist: meta.artist,
+            title: meta.title,
+            album: meta.album,
+            duration_ms: meta.duration_ms,
+            mbid: None,
+        }, played_at, None).await
+        .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        // Also queue YT Music history update
+        crate::scrobble::queue_ytm_history(&self.db, user_id, &video_id, played_at).await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>> {
+        if !self.config.ytm_enabled {
+            return Ok(vec![]);
+        }
+
+        // Search for artist and get their top tracks
+        let tracks = self.execute_with_circuit(|| async {
+            ytm::search_shadow_songs(&self.db, artist, count * 2)
+                .await
+                .map_err(|e| ProviderError::Upstream(e.to_string()))
+        }).await.unwrap_or_default();
+
+        let mut result = Vec::new();
+        for song in tracks.into_iter().take(count) {
+            if let Ok(meta) = self.ensure_meta(&song.video_id, "").await {
+                result.push(self.track_meta_to_track(&meta, false));
+            }
+        }
+        Ok(result)
+    }
+
+    async fn similar_songs(&self, seed_id: &str, count: usize) -> ProviderResult<Vec<Track>> {
+        if !self.config.ytm_enabled {
+            return Ok(vec![]);
+        }
+
+        let video_id = self.strip_yt_prefix(seed_id)
+            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", seed_id)))?;
+
+        // Get radio/next tracks from YT Music (fallback to search for now)
+        let tracks = self.execute_with_circuit(|| async {
+            let meta = self.ensure_meta(&video_id, "").await?;
+            // Use search for similar tracks based on artist
+            crate::ytm::search_shadow_songs(&self.db, &meta.artist, count * 2)
+                .await
+                .map_err(|e| ProviderError::Upstream(e.to_string()))
+        }).await.unwrap_or_default();
+
+        let mut result = Vec::new();
+        for song in tracks.into_iter().take(count) {
+            if let Ok(meta) = self.ensure_meta(&song.video_id, "").await {
+                result.push(self.track_meta_to_track(&meta, false));
+            }
+        }
+        Ok(result)
+    }
+
+    async fn random_songs(&self, count: usize, user_id: &str) -> ProviderResult<Vec<Track>> {
+        if !self.config.ytm_enabled {
+            return Ok(vec![]);
+        }
+
+        // Get random tracks from shadow DB, excluding disliked
+        let disliked: HashSet<String> = sqlx::query_scalar(
+            "SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track'"
+        )
+        .bind(user_id)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+        let tracks: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT video_id, title, artist, album, duration_ms, created_at
+             FROM ytm_tracks
+             WHERE video_id NOT IN (SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track')
+             ORDER BY RANDOM() LIMIT ?"
+        )
+        .bind(user_id)
+        .bind((count * 2) as i64)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        let mut result = Vec::new();
+        for (video_id, title, artist, album, duration_ms, created) in tracks {
+            let id = self.make_track_id(&video_id);
+            if disliked.contains(&id) || result.len() >= count {
+                continue;
+            }
+            let meta = TrackMeta {
+                video_id,
+                title,
+                artist,
+                album,
+                duration_ms,
+                thumbnail: String::new(),
+                created_at: created,
+                year: None,
+                genre: None,
+                track: None,
+            };
+            result.push(self.track_meta_to_track(&meta, false));
+        }
+        Ok(result)
+    }
+
+    async fn starred(&self, user_id: &str) -> ProviderResult<SearchResult> {
+        if !self.config.ytm_enabled {
+            return Ok(SearchResult { artists: vec![], albums: vec![], tracks: vec![] });
+        }
+
+        let starred_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id LIKE ?"
+        )
+        .bind(user_id)
+        .bind(format!("{}%", YT_PREFIX))
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        let mut tracks = Vec::new();
+        for id in starred_ids {
+            if let Some(video_id) = id.strip_prefix(YT_PREFIX) {
+                if let Ok(meta) = self.ensure_meta(video_id, user_id).await {
+                    tracks.push(self.track_meta_to_track(&meta, true));
+                }
+            }
+        }
+
+        Ok(SearchResult { artists: vec![], albums: vec![], tracks })
+    }
+
+    async fn album_list(&self, list_type: &str, size: usize, offset: usize) -> ProviderResult<Vec<Album>> {
+        if !self.config.ytm_enabled {
+            return Ok(vec![]);
+        }
+
+        // Only support basic types for YT
+        if list_type != "alphabeticalByName" && list_type != "newest" {
+            return Ok(vec![]);
+        }
+
+        let order = if list_type == "newest" { "created_at DESC" } else { "title COLLATE NOCASE" };
+
+        let rows: Vec<(String, String, String, String, i64, i64, i64, Option<String>, i64)> = sqlx::query_as(&format!(
+            "SELECT album_id, title, artist, artist_id, track_count, duration_ms, COALESCE(year, 0), genre, created_at
+             FROM ytm_albums
+             WHERE title != ?
+             ORDER BY {} LIMIT ? OFFSET ?",
+            order
+        ))
+        .bind(ytm::NO_ALBUM)
+        .bind(size as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| ProviderError::Internal(e.to_string()))?;
+
+        Ok(rows.into_iter().map(|(id, title, artist, artist_id, count, duration, year, genre, created)| {
+            Album {
+                id: self.make_album_id(&artist, &title),
+                name: title,
+                artist: artist.clone(),
+                artist_id: if artist_id.is_empty() {
+                    self.make_artist_id(YTM_ARTIST_NAME)
+                } else {
+                    self.make_artist_id(&artist_id)
+                },
+                track_count: count,
+                duration_secs: duration / 1000,
+                year: if year == 0 { None } else { Some(year) },
+                genre,
+                cover_art: id,
+                created_at: created,
+                tracks: vec![],
+            }
+        }).collect())
+    }
+}

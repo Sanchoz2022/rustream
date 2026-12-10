@@ -201,7 +201,18 @@ pub async fn live_queue(db: &SqlitePool, user_id: &str, count: i64) -> Result<Ve
         let starred = star_map.contains(&id);
         ytm_scored.push((
             score,
-            ytm_track_json(&video_id, &title, &artist, &album, duration_ms, starred, 0),
+            ytm_track_json(
+                &video_id,
+                &title,
+                &artist,
+                &album,
+                duration_ms,
+                starred,
+                chrono::Utc::now().timestamp(),
+                None,
+                None,
+                None,
+            ),
         ));
     }
     ytm_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));

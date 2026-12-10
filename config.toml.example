@@ -32,6 +32,10 @@ ytm_cache_dir = "cache/ytm"
 ytm_cache_max_mb = 1024
 # Прокси для YouTube Music, если сеть сервера его не пускает
 # (используется и для запросов, и для yt-dlp):
+# Необязательный sidecar ytmusicapi (deploy/ytm-sidecar): из него приходят
+# жанры, полные треклисты и все исполнители альбома. Без него сервер
+# работает как раньше, через InnerTube.
+# ytm_sidecar_url = "http://127.0.0.1:8791"
 # ytm_proxy = "socks5h://192.168.10.5:1080"   # или "http://host:3128"
 
 # Last.fm: приложение на https://www.last.fm/api/account/create
@@ -48,3 +52,7 @@ ytm_cache_max_mb = 1024
 # listenbrainz_service_token = ""
 # recs_refresh_hours = 6
 # scrobble_sync_secs = 45
+
+# Периодическая сверка личных данных с аккаунтом YouTube Music (секунды,
+# 0 — выкл): лайки по diff и плейлисты библиотеки инкрементально.
+# ytm_sync_secs = 900

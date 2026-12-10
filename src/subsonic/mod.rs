@@ -14,14 +14,21 @@ use axum::{
     Extension, Json, Router,
 };
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 use tokio::sync::RwLock;
 
 use crate::auth::{self, AuthUser};
 use crate::AppState;
+use crate::providers;
 
-const VERSION: &str = "1.16.1";
+pub const VERSION: &str = "1.16.1";
+pub const SERVER_NAME: &str = "rustream";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const OPENSONIC_VERSION: &str = "1";
 
 pub fn routes(state: Arc<RwLock<AppState>>) -> Router<Arc<RwLock<AppState>>> {
     let mut router: Router<Arc<RwLock<AppState>>> = Router::new();
@@ -72,9 +79,10 @@ pub fn routes(state: Arc<RwLock<AppState>>) -> Router<Arc<RwLock<AppState>>> {
     route!("/getRandomSongs", get_random_songs);
     route!("/getStarred2", get_starred);
     route!("/getStarred", get_starred);
-    route!("/search2", search3);
-    route!("/search3", search3);
+    route!("/search2", search3_new);
+    route!("/search3", search3_new);
     route!("/getGenres", get_genres);
+    route!("/getSongsByGenre", get_songs_by_genre);
     route!("/getLyrics", get_lyrics);
     route!("/getCoverArt", get_cover_art);
     route!("/stream", stream);
@@ -158,7 +166,16 @@ async fn subsonic_middleware(
     };
     request.extensions_mut().insert(user);
 
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
+    // Add OpenSubsonic identification headers to all responses
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-opensubsonic"),
+        HeaderValue::from_static("true"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-opensubsonic-version"),
+        HeaderValue::from_static(OPENSONIC_VERSION),
+    );
     if wants_json {
         return response;
     }
@@ -214,6 +231,9 @@ fn auth_failure_response(json: bool) -> Response {
             "subsonic-response": {
                 "status": "failed",
                 "version": VERSION,
+                "type": SERVER_NAME,
+                "serverVersion": SERVER_VERSION,
+                "openSubsonic": true,
                 "error": { "code": 40, "message": "Wrong username or password" }
             }
         }))
@@ -222,9 +242,9 @@ fn auth_failure_response(json: bool) -> Response {
 
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-         <subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"failed\" version=\"{}\">\
+         <subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"failed\" version=\"{}\" type=\"{}\" serverVersion=\"{}\" openSubsonic=\"true\">\
          <error code=\"40\" message=\"Wrong username or password\"/></subsonic-response>",
-        VERSION
+        VERSION, SERVER_NAME, SERVER_VERSION
     );
     (
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
@@ -354,6 +374,9 @@ fn ok(mut extra: Value) -> Json<Value> {
     if let Some(obj) = extra.as_object_mut() {
         obj.insert("status".to_string(), json!("ok"));
         obj.insert("version".to_string(), json!(VERSION));
+        obj.insert("type".to_string(), json!(SERVER_NAME));
+        obj.insert("serverVersion".to_string(), json!(SERVER_VERSION));
+        obj.insert("openSubsonic".to_string(), json!(true));
     }
     Json(json!({ "subsonic-response": extra }))
 }
@@ -363,6 +386,9 @@ fn fail(code: i32, message: &str) -> Json<Value> {
         "subsonic-response": {
             "status": "failed",
             "version": VERSION,
+            "type": SERVER_NAME,
+            "serverVersion": SERVER_VERSION,
+            "openSubsonic": true,
             "error": { "code": code, "message": message }
         }
     }))
@@ -544,7 +570,13 @@ async fn get_music_folders(Query(_params): Query<HashMap<String, String>>) -> Js
 }
 
 async fn open_subsonic_extensions(Query(_params): Query<HashMap<String, String>>) -> Json<Value> {
-    ok(json!({ "openSubsonicExtensions": [] }))
+    // Declare only what is actually implemented. OpenSubsonic clients trust
+    // this list, and `template` is a placeholder from the spec docs.
+    ok(json!({
+        "openSubsonicExtensions": [
+            { "name": "topSongsByArtistId", "versions": [1] }
+        ]
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -664,80 +696,40 @@ async fn get_artist(
     let Some(id) = str_param(&params, "id") else {
         return fail(10, "Required parameter id is missing");
     };
-    let db = pool(&state).await;
 
-    // Виртуальный артист: альбомы собираются из теневой БД YouTube Music.
-    if id == crate::ytm::ARTIST_ID {
-        let albums = crate::ytm::albums(&db).await.unwrap_or_default();
-        let album_list: Vec<Value> = albums
-            .iter()
-            .map(|album| {
-                album_json(
-                    &album.id,
-                    &album.album,
-                    &album.artist,
-                    crate::ytm::ARTIST_ID,
-                    album.track_count,
-                    album.duration_ms / 1000,
-                    None,
-                    album.created_at,
-                )
-            })
-            .collect();
-        return ok(json!({
-            "artist": {
-                "id": crate::ytm::ARTIST_ID,
-                "name": crate::ytm::ARTIST_NAME,
-                "albumCount": album_list.len(),
-                "coverArt": crate::ytm::ARTIST_ID,
-                "album": album_list
-            }
-        }));
-    }
-
-    let artist: Option<(String, String, i64)> =
-        sqlx::query_as("SELECT artist_id, name, album_count FROM artists WHERE artist_id = ?")
-            .bind(&id)
-            .fetch_optional(&db)
-            .await
-            .unwrap_or(None);
-
-    let Some((artist_id, name, album_count)) = artist else {
-        return fail(70, "Artist not found");
+    let hub = {
+        let s = state.read().await;
+        s.hub.clone()
     };
 
-    let albums: Vec<(String, String, i64, i64, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT album_id, title, track_count, duration_ms, year, created_at
-         FROM albums WHERE artist_id = ? ORDER BY COALESCE(year, 0), title COLLATE NOCASE",
-    )
-    .bind(&artist_id)
-    .fetch_all(&db)
-    .await
-    .unwrap_or_default();
+    let artist = hub.artist(&id).await;
 
-    let album_list: Vec<Value> = albums
-        .into_iter()
-        .map(|(album_id, title, count, duration_ms, year, created)| {
-            album_json(
-                &album_id,
-                &title,
-                &name,
-                &artist_id,
-                count,
-                duration_ms / 1000,
-                year,
-                created,
-            )
-        })
-        .collect();
+    let artist = match artist {
+        Ok(a) => a,
+        Err(e) => return fail(70, &e.to_string()),
+    };
+
+    let albums: Vec<Value> = artist.albums.into_iter().map(|a| {
+        album_json(
+            &a.id,
+            &a.name,
+            &a.artist,
+            &a.artist_id,
+            a.track_count,
+            a.duration_secs,
+            a.year,
+            a.created_at,
+        )
+    }).collect();
 
     ok(json!({
         "artist": {
-            "id": artist_id,
-            "name": name,
-            "albumCount": album_count,
-            "coverArt": artist_id,
-            "album": album_list
+            "id": artist.id,
+            "name": artist.name,
+            "albumCount": artist.album_count,
+            "coverArt": artist.cover_art,
+            "artistImageUrl": artist.artist_image_url,
+            "album": albums
         }
     }))
 }
@@ -750,6 +742,40 @@ async fn get_artist_info(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+
+    // Виртуальные артисты YouTube Music: описание и аватар из sidecar.
+    if id == crate::ytm::ARTIST_ID || id.starts_with(crate::ytm::ARTIST_PREFIX) {
+        let ytm = state.read().await.ytm.clone();
+        let artist = if id == crate::ytm::ARTIST_ID {
+            None
+        } else {
+            crate::ytm::sync_artist(&ytm, &db, &id).await
+        };
+        if id != crate::ytm::ARTIST_ID && artist.is_none() {
+            return fail(70, "Artist not found");
+        }
+        let name = artist
+            .as_ref()
+            .map(|artist| artist.name.clone())
+            .unwrap_or_else(|| crate::ytm::ARTIST_NAME.to_string());
+        let biography = artist
+            .as_ref()
+            .map(|artist| artist.description.clone())
+            .filter(|description| !description.trim().is_empty())
+            .unwrap_or_else(|| format!("{name} — виртуальная дискография YouTube Music."));
+        return ok(json!({
+            "artistInfo2": {
+                "biography": biography,
+                "musicBrainzId": "",
+                "lastFmUrl": "",
+                "smallImageUrl": format!("/rest/getCoverArt.view?id={}&size=300", id),
+                "mediumImageUrl": format!("/rest/getCoverArt.view?id={}&size=600", id),
+                "largeImageUrl": format!("/rest/getCoverArt.view?id={}", id),
+                "similarArtist": []
+            }
+        }));
+    }
+
     let artist: Option<(String, i64)> =
         sqlx::query_as("SELECT name, album_count FROM artists WHERE artist_id = ?")
             .bind(&id)
@@ -785,7 +811,8 @@ async fn get_album_info(
 
     // Информация о виртуальном альбоме YouTube Music.
     if id.starts_with(crate::ytm::ALBUM_PREFIX) {
-        let Some(album) = crate::ytm::album_by_id(&db, &id).await else {
+        let ytm = state.read().await.ytm.clone();
+        let Some(album) = crate::ytm::sync_album(&ytm, &db, &id).await else {
             return fail(70, "Album not found");
         };
         return ok(json!({
@@ -799,8 +826,8 @@ async fn get_album_info(
                 "smallImageUrl": format!("/rest/getCoverArt.view?id={}&size=300", id),
                 "mediumImageUrl": format!("/rest/getCoverArt.view?id={}&size=600", id),
                 "largeImageUrl": format!("/rest/getCoverArt.view?id={}", id),
-                "genre": Value::Null,
-                "year": Value::Null
+                "genre": album.genre,
+                "year": album.year
             }
         }));
     }
@@ -833,14 +860,39 @@ async fn get_album_info(
 }
 
 /// Songs by artist, most relevant first (simple local heuristic).
+/// Supports both `artist` (name) and `artistId` (Subsonic ID) parameters per OpenSubsonic.
 async fn get_top_songs(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let Some(artist) = str_param(&params, "artist") else {
-        return fail(10, "Required parameter artist is missing");
+    let hub = {
+        let s = state.read().await;
+        s.hub.clone()
     };
+
+    // OpenSubsonic `topSongsByArtistId`: `id` takes precedence over names.
+    let artist_name = str_param(&params, "artist");
+    let artist_id = str_param(&params, "id").or_else(|| str_param(&params, "artistId"));
+
+    let (artist, _resolved_artist_id) = if let Some(aid) = artist_id {
+        // Resolve artist name from ID via Hub
+        match hub.artist(&aid).await {
+            Ok(a) => (a.name, Some(aid)),
+            Err(_) => {
+                if let Some(an) = artist_name {
+                    (an, None)
+                } else {
+                    return fail(10, "Required parameter artist or artistId is missing");
+                }
+            }
+        }
+    } else if let Some(an) = artist_name {
+        (an, None)
+    } else {
+        return fail(10, "Required parameter artist or artistId is missing");
+    };
+
     let db = pool(&state).await;
     let count = int_param(&params, "count", 50).clamp(1, 500);
     let star_map = starred_ids(&db, &user.user_id, "track").await;
@@ -935,111 +987,60 @@ async fn get_album(
     let Some(id) = str_param(&params, "id") else {
         return fail(10, "Required parameter id is missing");
     };
-    let db = pool(&state).await;
 
-    // Виртуальный альбом YouTube Music из теневой БД.
-    if id.starts_with(crate::ytm::ALBUM_PREFIX) {
-        let Some(album) = crate::ytm::album_by_id(&db, &id).await else {
-            return fail(70, "Album not found");
-        };
-        let songs = crate::ytm::album_tracks(&db, &user.user_id, &album.artist, &album.album)
-            .await
-            .unwrap_or_default();
-        return ok(json!({
-            "album": {
-                "id": album.id,
-                "name": album.album,
-                "artist": album.artist,
-                "artistId": crate::ytm::ARTIST_ID,
-                "coverArt": album.id,
-                "songCount": album.track_count,
-                "duration": album.duration_ms / 1000,
-                "created": chrono::DateTime::from_timestamp(album.created_at, 0)
-                    .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-                "playCount": 0,
-                "song": songs
-            }
-        }));
-    }
-
-    let album: Option<(String, String, String, String, i64, i64, Option<i64>, i64)> =
-        sqlx::query_as(
-            "SELECT a.album_id, a.title, ar.name, a.artist_id, a.track_count, a.duration_ms, a.year, a.created_at
-             FROM albums a JOIN artists ar ON ar.artist_id = a.artist_id
-             WHERE a.album_id = ?",
-        )
-        .bind(&id)
-        .fetch_optional(&db)
-        .await
-        .unwrap_or(None);
-
-    let Some((album_id, title, artist, artist_id, count, duration_ms, year, created)) = album
-    else {
-        return fail(70, "Album not found");
+    let hub = {
+        let s = state.read().await;
+        s.hub.clone()
     };
 
-    let star_map = starred_ids(&db, &user.user_id, "track").await;
-    let tracks: Vec<(String, String, i64, i64, i64, Option<i64>, Option<i64>, String, String, i64)> =
-        sqlx::query_as(
-            "SELECT track_id, title, COALESCE(track_number, 0), duration_ms, file_size, bitrate,
-                    sample_rate, suffix, content_type, created_at
-             FROM tracks WHERE album_id = ? ORDER BY COALESCE(track_number, 0), title COLLATE NOCASE",
-        )
-        .bind(&album_id)
-        .fetch_all(&db)
-        .await
-        .unwrap_or_default();
+    let album = hub.album(&id).await;
 
-    let songs: Vec<Value> = tracks
-        .into_iter()
-        .map(
-            |(
-                track_id,
-                t_title,
-                track,
-                t_duration,
-                size,
-                bitrate,
-                _sample,
-                suffix,
-                ctype,
-                t_created,
-            )| {
-                song_json(
-                    &track_id,
-                    &t_title,
-                    &title,
-                    &album_id,
-                    &artist,
-                    &artist_id,
-                    Some(track),
-                    year,
-                    t_duration / 1000,
-                    bitrate,
-                    size,
-                    &suffix,
-                    &ctype,
-                    "",
-                    t_created,
-                    star_map.contains(&track_id),
-                )
-            },
+    let album = match album {
+        Ok(a) => a,
+        Err(e) => return fail(70, &e.to_string()),
+    };
+
+    let star_map = {
+        let db = hub.local().db.clone();
+        starred_ids(&db, &user.user_id, "track").await
+    };
+
+    let songs: Vec<Value> = album.tracks.into_iter().map(|t| {
+        let starred = star_map.contains(&t.id);
+        song_json(
+            &t.id,
+            &t.title,
+            &t.album,
+            &t.album_id,
+            &t.artist,
+            &t.artist_id,
+            t.track_number,
+            t.year,
+            t.duration_secs,
+            t.bitrate,
+            t.size.unwrap_or(0),
+            &t.suffix,
+            &t.content_type,
+            "",
+            t.created_at,
+            starred,
         )
-        .collect();
+    }).collect();
 
     ok(json!({
         "album": {
-            "id": album_id,
-            "name": title,
-            "artist": artist,
-            "artistId": artist_id,
-            "coverArt": album_id,
-            "songCount": count,
-            "duration": duration_ms / 1000,
-            "year": year,
-            "created": chrono::DateTime::from_timestamp(created, 0)
+            "id": album.id,
+            "name": album.name,
+            "artist": album.artist,
+            "artistId": album.artist_id,
+            "coverArt": album.cover_art,
+            "songCount": album.track_count,
+            "duration": album.duration_secs,
+            "year": album.year,
+            "created": chrono::DateTime::from_timestamp(album.created_at, 0)
                 .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
             "playCount": 0,
+            "genre": album.genre,
             "song": songs
         }
     }))
@@ -1151,6 +1152,11 @@ async fn get_music_directory(
         let children: Vec<Value> = albums
             .iter()
             .map(|album| {
+                let artist_id = if album.artist_id.is_empty() {
+                    crate::ytm::ARTIST_ID
+                } else {
+                    &album.artist_id
+                };
                 json!({
                     "id": album.id,
                     "parent": crate::ytm::ARTIST_ID,
@@ -1158,8 +1164,9 @@ async fn get_music_directory(
                     "title": album.album,
                     "album": album.album,
                     "artist": album.artist,
+                    "artistId": artist_id,
                     "track": null,
-                    "year": null,
+                    "year": album.year,
                     "duration": album.duration_ms / 1000,
                     "coverArt": album.id,
                     "albumCount": 1,
@@ -1177,8 +1184,48 @@ async fn get_music_directory(
         }));
     }
 
+    // Страница артиста YouTube Music: его альбомы как обычные каталоги.
+    if id.starts_with(crate::ytm::ARTIST_PREFIX) {
+        let ytm = state.read().await.ytm.clone();
+        let Some(artist) = crate::ytm::sync_artist(&ytm, &db, &id).await else {
+            return fail(70, "Directory not found");
+        };
+        let albums = crate::ytm::albums_by_artist(&db, &id)
+            .await
+            .unwrap_or_default();
+        let children: Vec<Value> = albums
+            .iter()
+            .map(|album| {
+                json!({
+                    "id": album.id,
+                    "parent": artist.artist_id,
+                    "isDir": true,
+                    "title": album.album,
+                    "album": album.album,
+                    "artist": album.artist,
+                    "artistId": artist.artist_id,
+                    "track": null,
+                    "year": album.year,
+                    "duration": album.duration_ms / 1000,
+                    "coverArt": album.id,
+                    "albumCount": 1,
+                    "userRating": 0
+                })
+            })
+            .collect();
+        return ok(json!({
+            "directory": {
+                "id": artist.artist_id,
+                "parent": crate::ytm::ARTIST_ID,
+                "name": artist.name,
+                "child": children
+            }
+        }));
+    }
+
     if id.starts_with(crate::ytm::ALBUM_PREFIX) {
-        let Some(album) = crate::ytm::album_by_id(&db, &id).await else {
+        let ytm = state.read().await.ytm.clone();
+        let Some(album) = crate::ytm::sync_album(&ytm, &db, &id).await else {
             return fail(70, "Directory not found");
         };
         let tracks = crate::ytm::album_tracks(&db, &user.user_id, &album.artist, &album.album)
@@ -1353,9 +1400,12 @@ async fn get_album_list(
     let from_year = params.get("fromYear").and_then(|v| v.parse::<i64>().ok());
     let to_year = params.get("toYear").and_then(|v| v.parse::<i64>().ok());
 
+    // Сопоставляем жанр со всеми вариантами написания: getGenres отдаёт
+    // каноническое имя («dubstep»), а в тегах может лежать «Dub Step».
+    let genre_variants = genre.as_deref().map(crate::genre::variants);
     let mut where_sql = String::from("1=1");
-    if let Some(g) = &genre {
-        where_sql.push_str(&format!(" AND a.genre = '{}'", g.replace('\'', "''")));
+    if let Some(variants) = &genre_variants {
+        where_sql.push_str(&format!(" AND {}", genre_in_clause("a.genre", variants)));
     }
     if let Some(from) = from_year {
         where_sql.push_str(&format!(" AND a.year >= {}", from));
@@ -1419,25 +1469,55 @@ async fn get_album_list(
 
     // Виртуальные альбомы YouTube Music дописываются на первую страницу
     // списка, чтобы «весь YouTube Music» был виден и в каталоге альбомов.
-    // Фильтры по жанру/году к ним не применяются — в метаданных YouTube этих
-    // полей нет.
+    // При фильтре по жанру берём только совпавшие альбомы: их жанры живут
+    // в ytm_albums и тоже попадают в getGenres.
     let config = state.read().await.config.clone();
-    if config.ytm_enabled
-        && offset == 0
-        && genre.is_none()
-        && from_year.is_none()
-        && to_year.is_none()
-    {
-        for album in crate::ytm::albums(&db).await.unwrap_or_default() {
+    if config.ytm_enabled && offset == 0 && from_year.is_none() && to_year.is_none() {
+        let ytm_albums: Vec<(String, String, String, String, i64, i64, Option<i64>, i64)> =
+            match &genre_variants {
+                Some(variants) => {
+                    let sql = format!(
+                        "SELECT album_id, title, artist, artist_id, track_count, duration_ms,
+                                year, created_at
+                         FROM ytm_albums WHERE {}
+                         ORDER BY title COLLATE NOCASE LIMIT ?",
+                        genre_in_clause("genre", variants)
+                    );
+                    sqlx::query_as(&sql)
+                        .bind(size)
+                        .fetch_all(&db)
+                        .await
+                        .unwrap_or_default()
+                }
+                None => crate::ytm::albums(&db)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|album| {
+                        (
+                            album.id,
+                            album.album,
+                            album.artist,
+                            crate::ytm::ARTIST_ID.to_string(),
+                            album.track_count,
+                            album.duration_ms,
+                            None,
+                            album.created_at,
+                        )
+                    })
+                    .collect(),
+            };
+
+        for (id, title, artist, artist_id, count, duration_ms, year, created) in ytm_albums {
             albums.push(album_json(
-                &album.id,
-                &album.album,
-                &album.artist,
-                crate::ytm::ARTIST_ID,
-                album.track_count,
-                album.duration_ms / 1000,
-                None,
-                album.created_at,
+                &id,
+                &title,
+                &artist,
+                &artist_id,
+                count,
+                duration_ms / 1000,
+                year,
+                created,
             ));
         }
     }
@@ -1569,6 +1649,9 @@ async fn get_random_songs(
                     duration_ms,
                     star_map.contains(&id),
                     created,
+                    None,
+                    None,
+                    None,
                 ));
             }
         }
@@ -1676,7 +1759,9 @@ async fn get_similar_songs(
 // Search
 // ---------------------------------------------------------------------------
 
-async fn search3(
+
+// New unified search using Provider Hub
+async fn search3_new(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
@@ -1689,202 +1774,69 @@ async fn search3(
         }));
     }
 
-    let db = pool(&state).await;
-    let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
-    let artist_count = int_param(&params, "artistCount", 20).clamp(1, 100);
-    let album_count = int_param(&params, "albumCount", 20).clamp(1, 100);
-    let song_count = int_param(&params, "songCount", 40).clamp(1, 200);
-    let star_map = starred_ids(&db, &user.user_id, "track").await;
+    let song_count = int_param(&params, "songCount", 40).clamp(1, 200) as usize;
 
-    let artists: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT artist_id, name, album_count FROM artists WHERE name LIKE ? ESCAPE '\\'
-         ORDER BY name COLLATE NOCASE LIMIT ?",
-    )
-    .bind(&pattern)
-    .bind(artist_count)
-    .fetch_all(&db)
-    .await
-    .unwrap_or_default();
-
-    let albums: Vec<(String, String, String, String, i64, i64, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT a.album_id, a.title, ar.name, a.artist_id, a.track_count, a.duration_ms,
-                a.year, a.created_at
-         FROM albums a JOIN artists ar ON ar.artist_id = a.artist_id
-         WHERE a.title LIKE ? ESCAPE '\\' OR ar.name LIKE ? ESCAPE '\\'
-         ORDER BY a.title COLLATE NOCASE LIMIT ?",
-    )
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(album_count)
-    .fetch_all(&db)
-    .await
-    .unwrap_or_default();
-
-    let tracks: Vec<(String, String, i64, i64, i64, Option<i64>, Option<i64>, String, String, i64, String, String, String, Option<i64>, Option<i64>, String)> =
-        sqlx::query_as(
-            "SELECT t.track_id, t.title, COALESCE(t.track_number,0), t.duration_ms, t.file_size,
-                    t.bitrate, t.sample_rate, t.suffix, t.content_type, t.created_at,
-                    a.album_id, a.title, ar.name, a.year, a.created_at, ar.artist_id
-             FROM tracks t JOIN albums a ON a.album_id = t.album_id
-             JOIN artists ar ON ar.artist_id = t.artist_id
-             WHERE t.title LIKE ? ESCAPE '\\' OR a.title LIKE ? ESCAPE '\\' OR ar.name LIKE ? ESCAPE '\\'
-             ORDER BY t.title COLLATE NOCASE LIMIT ?",
-        )
-        .bind(&pattern)
-        .bind(&pattern)
-        .bind(&pattern)
-        .bind(song_count)
-        .fetch_all(&db)
-        .await
-        .unwrap_or_default();
-
-    let song_list: Vec<Value> = tracks
-        .into_iter()
-        .map(
-            |(
-                track_id,
-                title,
-                track,
-                duration,
-                size,
-                bitrate,
-                _sample,
-                suffix,
-                ctype,
-                created,
-                album_id,
-                album_title,
-                artist,
-                year,
-                _ac,
-                artist_id,
-            )| {
-                song_json(
-                    &track_id,
-                    &title,
-                    &album_title,
-                    &album_id,
-                    &artist,
-                    &artist_id,
-                    Some(track),
-                    year,
-                    duration / 1000,
-                    bitrate,
-                    size,
-                    &suffix,
-                    &ctype,
-                    "",
-                    created,
-                    star_map.contains(&track_id),
-                )
-            },
-        )
-        .collect();
-
-    // Локальные альбомы сразу в JSON, чтобы YTM-альбомы дописать в тот же
-    // список: локальные первыми, YTM после, отсортированные по названию.
-    let mut album_list: Vec<Value> = albums
-        .into_iter()
-        .map(
-            |(album_id, title, artist, artist_id, count, duration_ms, year, created)| {
-                album_json(
-                    &album_id,
-                    &title,
-                    &artist,
-                    &artist_id,
-                    count,
-                    duration_ms / 1000,
-                    year,
-                    created,
-                )
-            },
-        )
-        .collect();
-
-    // YouTube Music: сначала мгновенный поиск по теневой БД — всё, что сервер
-    // уже видел (поиски, лайки, радио, рекомендации), находится без сети и
-    // с уже проставленными звёздами. Затем живой поиск InnerTube добавляет
-    // свежие треки без дублей; общий бюджет — 4 секунды, чтобы медленный или
-    // сломанный YouTube не задерживал ответ и не рвал мобильных клиентов.
-    let mut song_list = song_list;
-    let (config, ytm) = {
-        let state = state.read().await;
-        (state.config.clone(), state.ytm.clone())
+    let hub = {
+        let s = state.read().await;
+        s.hub.clone()
     };
-    if config.ytm_enabled {
-        let mut seen: HashSet<String> = song_list
-            .iter()
-            .filter_map(|song| song["id"].as_str())
-            .map(String::from)
-            .collect();
-        match crate::ytm::search_shadow(&db, Some(&user.user_id), &query, song_count as usize).await
-        {
-            Ok(tracks) => {
-                for track in tracks {
-                    if let Some(id) = track["id"].as_str() {
-                        seen.insert(id.to_string());
-                    }
-                    song_list.push(track);
-                }
-            }
-            Err(error) => tracing::debug!("YouTube Music shadow search failed: {error:#}"),
-        }
 
-        let request = crate::ytm::list(
-            &ytm,
-            &db,
-            &user.user_id,
-            crate::ytm::Listing::Search(query.clone()),
-            song_count as usize,
-        );
-        if let Ok(Ok(Some(tracks))) =
-            tokio::time::timeout(std::time::Duration::from_secs(4), request).await
-        {
-            song_list.extend(
-                tracks
-                    .into_iter()
-                    .filter(|track| track["id"].as_str().is_none_or(|id| !seen.contains(id))),
-            );
-        }
+    let search_result = hub.search(&query, song_count).await;
 
-        // Виртуальные альбомы YouTube Music: запрос попадает и в каталог,
-        // собранный из теневой БД. Локальные альбомы остаются первыми,
-        // YTM-альбомы идут после, отсортированные по названию.
-        if let Ok(mut ytm_albums) = crate::ytm::albums(&db).await {
-            let needle = query.to_lowercase();
-            ytm_albums.retain(|album| {
-                album.album.to_lowercase().contains(&needle)
-                    || album.artist.to_lowercase().contains(&needle)
-            });
-            ytm_albums.sort_by(|a, b| {
-                a.album
-                    .to_lowercase()
-                    .cmp(&b.album.to_lowercase())
-                    .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
-            });
-            ytm_albums.truncate(album_count as usize);
-            for album in ytm_albums {
-                album_list.push(album_json(
-                    &album.id,
-                    &album.album,
-                    &album.artist,
-                    crate::ytm::ARTIST_ID,
-                    album.track_count,
-                    album.duration_ms / 1000,
-                    None,
-                    album.created_at,
-                ));
-            }
-        }
-    }
+    let search_result = match search_result {
+        Ok(r) => r,
+        Err(e) => return fail(70, &e.to_string()),
+    };
+
+    // Convert provider types to Subsonic JSON format
+    let star_map = {
+        let db = hub.local().db.clone();
+        starred_ids(&db, &user.user_id, "track").await
+    };
+
+    let artists: Vec<Value> = search_result.artists.into_iter().map(|a| {
+        artist_json(&a.id, &a.name, a.album_count)
+    }).collect();
+
+    let albums: Vec<Value> = search_result.albums.into_iter().map(|a| {
+        album_json(
+            &a.id,
+            &a.name,
+            &a.artist,
+            &a.artist_id,
+            a.track_count,
+            a.duration_secs,
+            a.year,
+            a.created_at,
+        )
+    }).collect();
+
+    let tracks: Vec<Value> = search_result.tracks.into_iter().map(|t| {
+        let starred = star_map.contains(&t.id);
+        song_json(
+            &t.id,
+            &t.title,
+            &t.album,
+            &t.album_id,
+            &t.artist,
+            &t.artist_id,
+            t.track_number,
+            t.year,
+            t.duration_secs,
+            t.bitrate,
+            t.size.unwrap_or(0),
+            &t.suffix,
+            &t.content_type,
+            "",
+            t.created_at,
+            starred,
+        )
+    }).collect();
 
     let result = json!({
-        "artist": artists
-            .into_iter()
-            .map(|(id, name, count)| artist_json(&id, &name, count))
-            .collect::<Vec<_>>(),
-        "album": album_list,
-        "song": song_list
+        "artist": artists,
+        "album": albums,
+        "song": tracks
     });
 
     ok(json!({ "searchResult3": result, "searchResult2": result }))
@@ -1898,24 +1850,69 @@ async fn get_cover_art(
     State(state): State<Arc<RwLock<AppState>>>,
     Query(params): Query<HashMap<String, String>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(id) = str_param(&params, "id") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let requested_size = int_param(&params, "size", 600).clamp(64, 1600) as u32;
+
     if let Some(video_id) = crate::ytm::video_id(&id) {
-        let (db, ytm) = {
+        let (db, ytm, config) = {
             let state = state.read().await;
-            (state.db.clone(), state.ytm.clone())
+            (state.db.clone(), state.ytm.clone(), state.config.clone())
         };
-        return crate::ytm::serve_cover(&ytm, &db, &user.user_id, video_id).await;
+        return crate::ytm::serve_cover(
+            &ytm,
+            &config,
+            &db,
+            &user.user_id,
+            video_id,
+            requested_size,
+        )
+        .await;
     }
     // Виртуальный альбом YouTube Music: обложка любого его трека.
     if id.starts_with(crate::ytm::ALBUM_PREFIX) {
-        let (db, ytm) = {
+        let (db, ytm, config) = {
             let state = state.read().await;
-            (state.db.clone(), state.ytm.clone())
+            (state.db.clone(), state.ytm.clone(), state.config.clone())
         };
-        return crate::ytm::serve_album_cover(&ytm, &db, &user.user_id, &id).await;
+        return crate::ytm::serve_album_cover(
+            &ytm,
+            &config,
+            &db,
+            &user.user_id,
+            &id,
+            requested_size,
+        )
+        .await;
+    }
+    // Виртуальный артист YouTube Music: обложка его первого альбома.
+    if id == crate::ytm::ARTIST_ID || id.starts_with(crate::ytm::ARTIST_PREFIX) {
+        let (db, ytm, config) = {
+            let state = state.read().await;
+            (state.db.clone(), state.ytm.clone(), state.config.clone())
+        };
+        let albums = if id == crate::ytm::ARTIST_ID {
+            crate::ytm::albums(&db).await.unwrap_or_default()
+        } else {
+            crate::ytm::albums_by_artist(&db, &id)
+                .await
+                .unwrap_or_default()
+        };
+        let Some(album) = albums.first() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        return crate::ytm::serve_album_cover(
+            &ytm,
+            &config,
+            &db,
+            &user.user_id,
+            &album.id,
+            requested_size,
+        )
+        .await;
     }
     let db = pool(&state).await;
 
@@ -1987,7 +1984,10 @@ async fn get_cover_art(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let requested_size = int_param(&params, "size", 600).clamp(64, 1600) as u32;
+    let key = cover_cache_key(&path, requested_size).await;
+    if let Some((data, mime)) = cached_cover(&key) {
+        return cover_response(data, &mime, &key, &headers);
+    }
 
     let (data, mime) = if let Some(embedded_path) = path.strip_prefix("embed:") {
         match crate::scanner::tags::embedded_cover(std::path::Path::new(embedded_path)) {
@@ -2006,16 +2006,99 @@ async fn get_cover_art(
         None => (data, mime),
     };
 
+    store_cover(key.clone(), data.clone(), mime.clone());
+    cover_response(data, &mime, &key, &headers)
+}
+
+/// Готовые обложки в памяти: декодирование и ресайз — самая дорогая часть
+/// getCoverArt, а клиенты просят один и тот же размер десятки раз подряд.
+struct CoverCache {
+    entries: HashMap<String, (Vec<u8>, String, Instant)>,
+    bytes: usize,
+}
+
+const COVER_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+static COVER_CACHE: std::sync::OnceLock<std::sync::Mutex<CoverCache>> = std::sync::OnceLock::new();
+
+fn cover_cache() -> &'static std::sync::Mutex<CoverCache> {
+    COVER_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CoverCache {
+            entries: HashMap::new(),
+            bytes: 0,
+        })
+    })
+}
+
+async fn cover_cache_key(path: &str, size: u32) -> String {
+    let meta = tokio::fs::metadata(path).await.ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let len = meta.as_ref().map(std::fs::Metadata::len).unwrap_or(0);
+    format!("{path}|{size}|{mtime}|{len}")
+}
+
+fn cached_cover(key: &str) -> Option<(Vec<u8>, String)> {
+    let cache = cover_cache().lock().ok()?;
+    let (data, mime, _) = cache.entries.get(key)?;
+    Some((data.clone(), mime.clone()))
+}
+
+fn store_cover(key: String, data: Vec<u8>, mime: String) {
+    let Ok(mut cache) = cover_cache().lock() else {
+        return;
+    };
+    if let Some((old, _, _)) = cache.entries.remove(&key) {
+        cache.bytes = cache.bytes.saturating_sub(old.len());
+    }
+    while cache.bytes + data.len() > COVER_CACHE_MAX_BYTES && !cache.entries.is_empty() {
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, _, at))| *at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        if let Some((old, _, _)) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(old.len());
+        }
+    }
+    cache.bytes += data.len();
+    cache.entries.insert(key, (data, mime, Instant::now()));
+}
+
+fn cover_response(data: Vec<u8>, mime: &str, key: &str, headers: &HeaderMap) -> Response {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    let etag = format!("\"{}\"", hex::encode(&hasher.finalize()[..12]));
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(etag.as_str())
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .body(Body::empty())
+            .unwrap();
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::ETAG, etag)
         .body(Body::from(data))
         .unwrap()
 }
 
 /// Downscale cover art so a library grid does not download full-size scans.
-fn resize_cover(data: Vec<u8>, mime: &str, size: u32) -> Option<(Vec<u8>, String)> {
+pub(crate) fn resize_cover(data: Vec<u8>, mime: &str, size: u32) -> Option<(Vec<u8>, String)> {
     let image = image::load_from_memory(&data).ok()?;
     if image.width() <= size && image.height() <= size {
         return None;
@@ -2055,12 +2138,19 @@ async fn stream(
     let Some(id) = str_param(&params, "id") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let (db, config, ytm) = {
-        let state = state.read().await;
-        (state.db.clone(), state.config.clone(), state.ytm.clone())
+
+    let hub = {
+        let s = state.read().await;
+        s.hub.clone()
     };
-    // Local library or YouTube Music, depending on the id prefix.
-    crate::api::playback::serve(&db, &config, &ytm, &user.user_id, &id, &headers).await
+
+    let range = providers::Range::from_header(&headers);
+    let response = hub.stream(&id, range).await;
+
+    match response {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2125,7 +2215,30 @@ async fn get_genres(
     .await
     .unwrap_or_default();
 
-    let genres: Vec<Value> = rows
+    // Жанры YouTube Music приходят из sidecar (MusicBrainz) и живут в
+    // ytm_albums; клиенты видят один общий список жанров для обеих библиотек.
+    let ytm_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT COALESCE(NULLIF(genre, ''), 'Unknown') AS g, COUNT(*), SUM(track_count)
+         FROM ytm_albums GROUP BY g",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+
+    let mut merged: HashMap<String, (i64, i64)> = HashMap::new();
+    for (name, album_count, song_count) in rows.into_iter().chain(ytm_rows) {
+        let normalized = crate::genre::normalize(&name);
+        let entry = merged.entry(normalized).or_insert((0, 0));
+        entry.0 += album_count;
+        entry.1 += song_count;
+    }
+    let mut genres: Vec<(String, i64, i64)> = merged
+        .into_iter()
+        .map(|(name, (albums, songs))| (name, albums, songs))
+        .collect();
+    genres.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+    let genres: Vec<Value> = genres
         .into_iter()
         .map(|(name, album_count, song_count)| {
             json!({ "value": name, "songCount": song_count, "albumCount": album_count })
@@ -2133,6 +2246,136 @@ async fn get_genres(
         .collect();
 
     ok(json!({ "genres": { "genre": genres } }))
+}
+
+/// Standard Subsonic `getSongsByGenre`: tracks whose album genre matches.
+/// Albums carry the genre (the `tracks` table has no genre column), and YT
+/// Music tracks keep theirs in `ytm_tracks`.
+async fn get_songs_by_genre(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let Some(genre) = str_param(&params, "genre") else {
+        return fail(10, "Required parameter genre is missing");
+    };
+    let db = pool(&state).await;
+    let count = int_param(&params, "count", 50).clamp(1, 500);
+    let offset = int_param(&params, "offset", 0);
+    let variants = crate::genre::variants(&genre);
+    let star_map = starred_ids(&db, &user.user_id, "track").await;
+
+    let sql = format!(
+        "SELECT t.track_id, t.title, COALESCE(t.track_number,0), t.duration_ms, t.file_size,
+                t.bitrate, t.sample_rate, t.suffix, t.content_type, t.created_at,
+                a.album_id, a.title, ar.name, a.year, a.created_at, ar.artist_id
+         FROM tracks t JOIN albums a ON a.album_id = t.album_id
+         JOIN artists ar ON ar.artist_id = t.artist_id
+         WHERE {}
+         ORDER BY ar.name COLLATE NOCASE, a.year, COALESCE(t.track_number,0)
+         LIMIT ? OFFSET ?",
+        genre_in_clause("a.genre", &variants)
+    );
+
+    let rows: Vec<(
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        String,
+    )> = sqlx::query_as(&sql)
+        .bind(count)
+        .bind(offset)
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default();
+
+    let mut songs: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(
+                track_id,
+                title,
+                track,
+                duration,
+                size,
+                bitrate,
+                _sample,
+                suffix,
+                ctype,
+                created,
+                album_id,
+                album_title,
+                artist,
+                year,
+                _album_created,
+                artist_id,
+            )| {
+                song_json(
+                    &track_id,
+                    &title,
+                    &album_title,
+                    &album_id,
+                    &artist,
+                    &artist_id,
+                    Some(track),
+                    year,
+                    duration / 1000,
+                    bitrate,
+                    size,
+                    &suffix,
+                    &ctype,
+                    "",
+                    created,
+                    star_map.contains(&track_id),
+                )
+            },
+        )
+        .collect();
+
+    let config = state.read().await.config.clone();
+    if config.ytm_enabled {
+        let ytm_sql = format!(
+            "SELECT video_id, title, artist, album, duration_ms, created_at
+             FROM ytm_tracks WHERE {}
+             ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE LIMIT ?",
+            genre_in_clause("genre", &variants)
+        );
+        let ytm_rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(&ytm_sql)
+            .bind(count)
+            .fetch_all(&db)
+            .await
+            .unwrap_or_default();
+
+        for (video_id, title, artist, album, duration_ms, created) in ytm_rows {
+            let id = format!("{}{video_id}", crate::ytm::ID_PREFIX);
+            songs.push(crate::ytm::track_json(
+                &video_id,
+                &title,
+                &artist,
+                &album,
+                duration_ms,
+                star_map.contains(&id),
+                created,
+                None,
+                None,
+                None,
+            ));
+        }
+    }
+
+    ok(json!({ "songsByGenre": { "song": songs } }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2578,6 +2821,9 @@ async fn update_playlist(
     else {
         return fail(10, "Required parameter playlistId is missing");
     };
+    if playlist_id.starts_with(crate::ytm::PLAYLIST_PREFIX) {
+        return fail(50, "Playlist is a read-only mirror of the YouTube Music library");
+    }
 
     let owner: Option<(Option<String>,)> =
         sqlx::query_as("SELECT user_id FROM playlists WHERE playlist_id = ?")
@@ -2677,6 +2923,9 @@ async fn delete_playlist(
     let Some(id) = str_param(&params, "id") else {
         return fail(10, "Required parameter id is missing");
     };
+    if id.starts_with(crate::ytm::PLAYLIST_PREFIX) {
+        return fail(50, "Playlist is a read-only mirror of the YouTube Music library");
+    }
     let db = pool(&state).await;
     let owner: Option<(Option<String>,)> =
         sqlx::query_as("SELECT user_id FROM playlists WHERE playlist_id = ?")
@@ -2727,34 +2976,46 @@ async fn set_star(
     items: &[(String, String)],
     star: bool,
 ) -> Json<Value> {
-    let db = pool(&state).await;
+    let hub = {
+        let s = state.read().await;
+        s.hub.clone()
+    };
+
     for (id, item_type) in items {
-        if star {
-            sqlx::query("DELETE FROM dislikes WHERE user_id = ? AND item_id = ? AND item_type = ?")
+        if item_type == "track" {
+            if let Err(e) = hub.like(id, user_id, star).await {
+                tracing::warn!("Failed to like/unlike track {}: {}", id, e);
+            }
+        } else if star {
+            // For albums/artists, just update local stars table
+            let db = hub.local().db.clone();
+            if star {
+                sqlx::query("DELETE FROM dislikes WHERE user_id = ? AND item_id = ? AND item_type = ?")
+                    .bind(user_id)
+                    .bind(id)
+                    .bind(item_type)
+                    .execute(&db)
+                    .await
+                    .ok();
+                sqlx::query(
+                    "INSERT OR REPLACE INTO stars (user_id, item_id, item_type, created_at) VALUES (?, ?, ?, ?)",
+                )
                 .bind(user_id)
                 .bind(id)
                 .bind(item_type)
+                .bind(chrono::Utc::now().timestamp())
                 .execute(&db)
                 .await
                 .ok();
-            sqlx::query(
-                "INSERT OR REPLACE INTO stars (user_id, item_id, item_type, created_at) VALUES (?, ?, ?, ?)",
-            )
-            .bind(user_id)
-            .bind(id)
-            .bind(item_type)
-            .bind(chrono::Utc::now().timestamp())
-            .execute(&db)
-            .await
-            .ok();
-        } else {
-            sqlx::query("DELETE FROM stars WHERE user_id = ? AND item_id = ? AND item_type = ?")
-                .bind(user_id)
-                .bind(id)
-                .bind(item_type)
-                .execute(&db)
-                .await
-                .ok();
+            } else {
+                sqlx::query("DELETE FROM stars WHERE user_id = ? AND item_id = ? AND item_type = ?")
+                    .bind(user_id)
+                    .bind(id)
+                    .bind(item_type)
+                    .execute(&db)
+                    .await
+                    .ok();
+            }
         }
     }
     ok(json!({}))
@@ -2916,9 +3177,9 @@ async fn scrobble(
         .map(|(_, value)| value == "true" || value == "1")
         .unwrap_or(true);
 
-    let (db, config, ytm) = {
+    let hub = {
         let app = state.read().await;
-        (app.db.clone(), app.config.clone(), app.ytm.clone())
+        app.hub.clone()
     };
     let now = chrono::Utc::now().timestamp();
 
@@ -2930,79 +3191,17 @@ async fn scrobble(
             .unwrap_or(0);
         let played_at = crate::scrobble::normalize_played_at(raw_time, now);
 
-        // Метаданные: локальная библиотека, теневая БД, live-fallback InnerTube.
-        let Some(info) = crate::scrobble::track_info_resolved(&ytm, &db, &user.user_id, id).await
-        else {
-            return fail(70, "Song not found");
-        };
-
         if !submission {
-            // Now Playing: play-ряд ведём для истории веб-панели, но не
-            // дожидаемся порога — и в LB уходит только playing_now.
-            if let Ok(play_id) =
-                crate::scrobble::record_start(&db, &user.user_id, id, "subsonic").await
-            {
-                if raw_time > 0 {
-                    let _ = crate::scrobble::update_play(
-                        &db,
-                        &config,
-                        &user.user_id,
-                        play_id,
-                        raw_time,
-                        false,
-                    )
-                    .await;
-                }
+            // Now Playing: report play to Hub (will queue to outbox)
+            if let Err(e) = hub.report_play(id, &user.user_id, played_at).await {
+                tracing::debug!("now_playing report failed for {}: {}", id, e);
             }
-            crate::scrobble::now_playing(&db, &config, &user.user_id, id, &info).await;
             continue;
         }
 
-        // Факт прослушивания.
-        match crate::scrobble::record_start(&db, &user.user_id, id, "subsonic").await {
-            Ok(play_id) => {
-                let _ = crate::scrobble::update_play(
-                    &db,
-                    &config,
-                    &user.user_id,
-                    play_id,
-                    raw_time,
-                    true,
-                )
-                .await;
-            }
-            Err(_) => return fail(70, "Song not found"),
-        }
-
-        let allowed = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT scrobble_enabled, scrobble_ytm FROM users WHERE user_id = ?",
-        )
-        .bind(&user.user_id)
-        .fetch_optional(&db)
-        .await
-        .ok()
-        .flatten()
-        .map(|(enabled, ytm_switch)| {
-            crate::scrobble::scrobbling_allowed(enabled != 0, ytm_switch != 0, id)
-        })
-        .unwrap_or(false);
-        if allowed {
-            match crate::scrobble::queue_submission(&db, &user.user_id, id, &info, played_at, None)
-                .await
-            {
-                Ok(true) => {
-                    tracing::info!(
-                        "scrobble queued for {} ({} — {})",
-                        user.username,
-                        info.artist,
-                        info.title
-                    );
-                }
-                Ok(false) => tracing::debug!("scrobble deduped for {}", user.username),
-                Err(error) => {
-                    tracing::warn!("scrobble queue failed: {error:#}");
-                }
-            }
+        // Факт прослушивания: report to Hub (will queue to outbox for LB/Last.fm/YT)
+        if let Err(e) = hub.report_play(id, &user.user_id, played_at).await {
+            tracing::warn!("scrobble report failed for {}: {}", id, e);
         }
     }
 
@@ -3135,17 +3334,26 @@ async fn get_scan_status(
     State(state): State<Arc<RwLock<AppState>>>,
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    let (scanning, last_scan, count) = {
+        let s = state.read().await;
+        (
+            s.scan_state.scanning.load(Ordering::SeqCst),
+            s.scan_state.last_scan.load(Ordering::SeqCst),
+            s.scan_state.last_scan_count.load(Ordering::SeqCst),
+        )
+    };
     let db = pool(&state).await;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks")
+    let current_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks")
         .fetch_one(&db)
         .await
         .unwrap_or(0);
+    let display_count = if count > 0 { count } else { current_count };
     ok(json!({
         "scanStatus": {
-            "scanning": false,
-            "count": count,
+            "scanning": scanning,
+            "count": display_count,
             "folderCount": 1,
-            "lastScan": iso(chrono::Utc::now().timestamp())
+            "lastScan": iso(last_scan)
         }
     }))
 }
@@ -3160,7 +3368,23 @@ async fn start_scan(
             tracing::error!("Manual scan failed: {}", e);
         }
     });
-    ok(json!({ "scanStatus": { "scanning": true, "count": 0 } }))
+    // Return immediately with current status - the scan will update state in background
+    let (_scanning, last_scan, count) = {
+        let s = state.read().await;
+        (
+            s.scan_state.scanning.load(Ordering::SeqCst),
+            s.scan_state.last_scan.load(Ordering::SeqCst),
+            s.scan_state.last_scan_count.load(Ordering::SeqCst),
+        )
+    };
+    ok(json!({
+        "scanStatus": {
+            "scanning": true,
+            "count": count,
+            "folderCount": 1,
+            "lastScan": iso(last_scan)
+        }
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -3207,4 +3431,72 @@ fn percent_decode(value: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// SQL fragment matching every stored spelling of one genre. Values come from
+/// `genre::variants` (fixed lowercase spellings) and are escaped anyway.
+fn genre_in_clause(column: &str, variants: &[String]) -> String {
+    let list = variants
+        .iter()
+        .map(|value| format!("'{}'", value.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("trim(lower({column})) IN ({list})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn genre_filter_matches_legacy_spellings() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE albums (album_id TEXT, genre TEXT)")
+            .execute(&db)
+            .await
+            .unwrap();
+        for (id, genre) in [
+            ("a", "Dubstep"),
+            ("b", "dub step"),
+            ("c", "Dub Step"),
+            ("d", "House"),
+            ("e", ""),
+            ("f", "drum & bass"),
+        ] {
+            sqlx::query("INSERT INTO albums (album_id, genre) VALUES (?, ?)")
+                .bind(id)
+                .bind(genre)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+
+        // Every spelling of "dubstep" is found, and nothing else.
+        let sql = format!(
+            "SELECT album_id FROM albums WHERE {} ORDER BY album_id",
+            genre_in_clause("genre", &crate::genre::variants("dubstep"))
+        );
+        let found: Vec<(String,)> = sqlx::query_as(&sql).fetch_all(&db).await.unwrap();
+        assert_eq!(
+            found.into_iter().map(|(id,)| id).collect::<Vec<_>>(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+
+        // Regression: the previous exact match (canonical name against the raw
+        // tag) returned zero rows for every one of these albums.
+        let old: Vec<(String,)> =
+            sqlx::query_as("SELECT album_id FROM albums WHERE genre = 'dubstep'")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert!(old.is_empty());
+
+        // Asking with an alias behaves the same.
+        let sql = format!(
+            "SELECT album_id FROM albums WHERE {}",
+            genre_in_clause("genre", &crate::genre::variants("DnB"))
+        );
+        let found: Vec<(String,)> = sqlx::query_as(&sql).fetch_all(&db).await.unwrap();
+        assert_eq!(found, vec![("f".to_string(),)]);
+    }
 }

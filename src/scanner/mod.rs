@@ -2,6 +2,8 @@ use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
@@ -91,7 +93,26 @@ pub async fn run_scanner(state: Arc<RwLock<AppState>>) -> Result<()> {
 /// Full rescan: rebuilds the library tables from the filesystem.
 pub async fn scan_all(state: Arc<RwLock<AppState>>) -> Result<()> {
     let _guard = SCAN_LOCK.lock().await;
-    scan_all_inner(state).await
+    // Set scanning state
+    {
+        let s = state.read().await;
+        s.scan_state.scanning.store(true, Ordering::SeqCst);
+    }
+    let result = scan_all_inner(state.clone()).await;
+    // Clear scanning state and update last scan info
+    {
+        let s = state.read().await;
+        s.scan_state.scanning.store(false, Ordering::SeqCst);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        s.scan_state.last_scan.store(now, Ordering::SeqCst);
+        // Get the track count after scan
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks")
+            .fetch_one(&s.db)
+            .await
+            .unwrap_or(0);
+        s.scan_state.last_scan_count.store(count, Ordering::SeqCst);
+    }
+    result
 }
 
 async fn scan_all_inner(state: Arc<RwLock<AppState>>) -> Result<()> {
@@ -298,11 +319,16 @@ async fn process_cue_image(
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown Album"),
     );
-    let album_title = cue_data
+    let cue_or_tag_album = cue_data
         .title
         .clone()
-        .or(tag_data.album.clone())
-        .unwrap_or(dir_title);
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| tag_data.album.clone().filter(|album| !album.trim().is_empty()));
+    let album_title = match cue_or_tag_album {
+        Some(album) if !is_junk_album(&album, root) => album,
+        _ if has_album_folder(root, &image_path) => dir_title,
+        _ => SINGLES_ALBUM.to_string(),
+    };
     let year = tag_data.year.or(dir_year);
 
     let artist_id = generate_id(&format!("artist:{}", artist_name.to_lowercase()));
@@ -418,11 +444,11 @@ async fn process_standalone_track(root: &Path, path: &Path, library: &mut Librar
         .unwrap_or_else(|| resolve_dir_artist(root, path));
     let artist_name = display_artist(root, path, &tag_artist);
 
-    let album_title = tag_data
-        .album
-        .clone()
-        .filter(|a| !a.trim().is_empty())
-        .unwrap_or(dir_album_title);
+    let album_title = match tag_data.album.clone().filter(|a| !a.trim().is_empty()) {
+        Some(album) if !is_junk_album(&album, root) => album,
+        _ if has_album_folder(root, path) => dir_album_title,
+        _ => SINGLES_ALBUM.to_string(),
+    };
     let year = tag_data.year.or(dir_year);
     let title = tag_data
         .title
@@ -654,6 +680,52 @@ fn prettify_dir(name: &str) -> String {
     name.replace('_', " ").trim().to_string()
 }
 
+/// Album names that are really downloader or root-folder noise rather than a
+/// real album title. Files downloaded from YouTube often carry
+/// `album=Music`/`album=YouTube`, which would otherwise create one fake album.
+const JUNK_ALBUM_NAMES: &[&str] = &[
+    "music",
+    "youtube",
+    "youtube music",
+    "downloads",
+    "download",
+    "audio",
+    "unknown",
+    "unknown album",
+    "no album",
+    "various",
+    "various artists",
+];
+
+/// Album used when a file has no usable album tag and no album folder.
+/// The album id includes the artist, so "Singles" of different artists stay
+/// separate instead of collapsing into one shared album.
+const SINGLES_ALBUM: &str = "Singles";
+
+fn is_junk_album(name: &str, root: &Path) -> bool {
+    let value = name.trim().to_lowercase();
+    if value.is_empty() {
+        return true;
+    }
+    if JUNK_ALBUM_NAMES.contains(&value.as_str()) {
+        return true;
+    }
+    // A tag equal to the music root folder name ("Music") is noise too.
+    root.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.trim().to_lowercase() == value)
+        .unwrap_or(false)
+}
+
+/// True when the file has a real album directory, i.e. it is not directly in
+/// the music root nor in an `Artist/` folder.
+fn has_album_folder(root: &Path, file: &Path) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    parent != root && parent.parent() != Some(root)
+}
+
 /// The artist for a file is the first directory below the music root. This is
 /// how the library is organised and it avoids tags splitting one artist into
 /// several entries ("Б.А.У.", "Бездна Анального Угнетения", ...).
@@ -835,5 +907,83 @@ mod tests {
             parse_album_dir("Insertion"),
             (None, "Insertion".to_string())
         );
+        assert_eq!(
+            parse_album_dir("[2024] Album"),
+            (Some(2024), "Album".to_string())
+        );
+        assert_eq!(
+            parse_album_dir("2024. Album"),
+            (Some(2024), "Album".to_string())
+        );
+    }
+
+    /// The actual library is flat: `~/Music/<track>.flac`, no Artist/Album
+    /// folders. There is no directory artist there; the tag must win, and the
+    /// music root ("Music") must not be mistaken for an album folder.
+    #[test]
+    fn test_flat_library_layout() {
+        let root = Path::new("/home/void-sanchoz/Music");
+        let track = root.join("NAGARAT_-_Чужак.flac");
+
+        assert_eq!(resolve_dir_artist(root, &track), "Unknown Artist");
+        assert_eq!(display_artist(root, &track, "Nagart"), "Nagart");
+        assert_eq!(parse_album_dir("Music"), (None, "Music".to_string()));
+    }
+
+    /// Common Artist/Album/Track layout still resolves the artist folder.
+    #[test]
+    fn test_artist_album_layout() {
+        let root = Path::new("/music");
+        let track = root.join("Chikoi_The_Maid/2012 - Insertion/01 - The Past.flac");
+
+        assert_eq!(resolve_dir_artist(root, &track), "Chikoi The Maid");
+        assert_eq!(
+            display_artist(root, &track, "Chikoi The Maid"),
+            "Chikoi The Maid"
+        );
+        assert_eq!(
+            parse_album_dir("2012 - Insertion"),
+            (Some(2012), "Insertion".to_string())
+        );
+
+        // Artist/track.flac: there is an artist folder but no album folder.
+        let two_levels = root.join("Nagart/Чужак.flac");
+        assert_eq!(resolve_dir_artist(root, &two_levels), "Nagart");
+        assert_eq!(
+            parse_album_dir("Nagart"),
+            (None, "Nagart".to_string())
+        );
+    }
+
+    #[test]
+    fn test_junk_album_names() {
+        let root = Path::new("/home/void-sanchoz/Music");
+        assert!(is_junk_album("Music", root));
+        assert!(is_junk_album(" music ", root));
+        assert!(is_junk_album("YouTube", root));
+        assert!(is_junk_album("various artists", root));
+        assert!(is_junk_album("", root));
+        assert!(!is_junk_album("13 ЭТАЖ", root));
+        assert!(!is_junk_album("OK Computer", root));
+    }
+
+    #[test]
+    fn test_flat_tracks_use_singles_without_collisions() {
+        let root = Path::new("/home/void-sanchoz/Music");
+
+        // Directly in the root and one level below it: no album directory.
+        assert!(!has_album_folder(root, &root.join("NAGARAT_-_Чужак.flac")));
+        assert!(!has_album_folder(root, &root.join("Nagart/Чужак.flac")));
+        assert!(has_album_folder(
+            root,
+            &root.join("Nagart/2012 - Insertion/01.flac")
+        ));
+
+        // The album id includes the artist, so "Singles" never collides.
+        let nagart = generate_id(&format!("artist:{}", "nagart"));
+        let other = generate_id(&format!("artist:{}", "other"));
+        let nagart_singles = generate_id(&format!("album:{}:{}", nagart, SINGLES_ALBUM.to_lowercase()));
+        let other_singles = generate_id(&format!("album:{}:{}", other, SINGLES_ALBUM.to_lowercase()));
+        assert_ne!(nagart_singles, other_singles);
     }
 }

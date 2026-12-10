@@ -1,0 +1,23 @@
+[Unit]
+Description=Rustream YouTube Music metadata sidecar (ytmusicapi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ytm-sidecar
+ExecStart=/opt/ytm-sidecar/venv/bin/python /opt/ytm-sidecar/app.py
+Environment=YTM_HOST=127.0.0.1
+Environment=YTM_PORT=8791
+Environment=HOME=/opt/ytm-sidecar
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/ytm-sidecar
+
+[Install]
+WantedBy=multi-user.target

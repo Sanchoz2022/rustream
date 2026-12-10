@@ -1499,6 +1499,27 @@ function closeModal() {
   document.body.classList.remove('modal-open');
 }
 
+function openHotkeysModal() {
+  const rows = [
+    ['Space', 'Играть / пауза'],
+    ['N', 'Следующий трек'],
+    ['P', 'Предыдущий трек'],
+    ['S', 'Перемешать'],
+    ['R', 'Повтор: выкл → все → один'],
+    ['M', 'Звук вкл / выкл'],
+    ['L', 'Лайк текущему треку'],
+    ['Shift + ← / →', 'Перемотка на 5 секунд'],
+    ['Ctrl + K', 'Поиск'],
+    ['Esc', 'Закрыть окно / плеер'],
+  ];
+  showModal({
+    title: 'Горячие клавиши',
+    body: `<div class="hotkeys">${rows
+      .map(([keys, label]) => `<div class="hotkey-row"><kbd>${keys}</kbd><span>${esc(label)}</span></div>`)
+      .join('')}</div>`,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Now playing panel
 // ---------------------------------------------------------------------------
@@ -3742,7 +3763,7 @@ document.addEventListener('keydown', (event) => {
     // P → предыдущий трек (только если не Ctrl+P для печати)
     if (event.key.toLowerCase() === 'p' && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
-      player.prev();
+      player.previous();
     }
     // M → mute/unmute
     if (event.key.toLowerCase() === 'm') {
@@ -3757,7 +3778,12 @@ document.addEventListener('keydown', (event) => {
     // R → repeat
     if (event.key.toLowerCase() === 'r') {
       event.preventDefault();
-      player.toggleRepeat();
+      player.cycleRepeat();
+    }
+    // ? → справка по горячим клавишам
+    if (event.key === '?') {
+      event.preventDefault();
+      openHotkeysModal();
     }
   }
   

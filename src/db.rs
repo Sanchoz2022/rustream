@@ -191,6 +191,33 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             last_used_at INTEGER NOT NULL
         );
 
+        -- Каталог YouTube Music: альбомы и артисты с настоящими id InnerTube
+        -- (MPREb_…/UC…), годом и обложкой. Ключи — Subsonic-id (хэш имени),
+        -- поэтому он не меняется, когда метаданные уточняются.
+        CREATE TABLE IF NOT EXISTS ytm_albums (
+            album_id TEXT PRIMARY KEY,
+            browse_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            artist_id TEXT NOT NULL DEFAULT '',
+            year INTEGER,
+            track_count INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            thumbnail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            synced_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ytm_artists (
+            artist_id TEXT PRIMARY KEY,
+            browse_id TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            thumbnail TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            synced_at INTEGER NOT NULL
+        );
+
         -- Теневая БД: общие метаданные YouTube Music (video_id одинаков для
         -- всех пользователей), а скачанные файлы остаются личными.
         CREATE TABLE IF NOT EXISTS ytm_files (
@@ -205,6 +232,8 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_ytm_tracks_used ON ytm_tracks(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_ytm_tracks_artist ON ytm_tracks(artist);
+        CREATE INDEX IF NOT EXISTS idx_ytm_albums_artist ON ytm_albums(artist_id);
+        CREATE INDEX IF NOT EXISTS idx_ytm_artists_name ON ytm_artists(name);
         CREATE INDEX IF NOT EXISTS idx_ytm_files_used ON ytm_files(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_id);
@@ -259,6 +288,19 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             mbid TEXT,
             PRIMARY KEY (playlist_id, position),
             FOREIGN KEY (playlist_id) REFERENCES lb_playlists(id) ON DELETE CASCADE
+        );
+
+        -- Outbox table for reliable async operations (scrobble, like, playlist sync, YT history)
+        CREATE TABLE IF NOT EXISTS outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            operation TEXT NOT NULL, -- 'scrobble', 'ytm_like', 'ytm_history', 'lb_playlist'
+            payload TEXT NOT NULL,   -- JSON payload
+            status TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'processing', 'done', 'failed', 'dead_letter'
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            next_retry_at INTEGER
         );"#,
     )
     .execute(pool)
@@ -273,6 +315,8 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         -- с тем же временем — вторая запись просто игнорируется.
         CREATE UNIQUE INDEX IF NOT EXISTS idx_scrobbles_dedupe ON scrobbles(user_id, track_id, played_at);
         CREATE INDEX IF NOT EXISTS idx_lb_playlists_user ON lb_playlists(user_id, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_outbox_status_retry ON outbox(status, next_retry_at);
+        CREATE INDEX IF NOT EXISTS idx_outbox_user ON outbox(user_id, status);
         "#,
     )
     .execute(pool)
@@ -299,12 +343,27 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ("users", "listenbrainz_token", "TEXT"),
         ("users", "lb_username", "TEXT"),
         ("playlists", "user_id", "TEXT"),
+        ("playlists", "synced_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("playlists", "remote_count", "INTEGER NOT NULL DEFAULT 0"),
         ("users", "theme", "TEXT"),
         ("users", "ytm_cookies_enc", "TEXT"),
         ("users", "ytm_account", "TEXT"),
         ("users", "ytm_updated_at", "INTEGER"),
         ("users", "scrobble_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("users", "scrobble_ytm", "INTEGER NOT NULL DEFAULT 1"),
+        ("ytm_tracks", "year", "INTEGER"),
+        ("ytm_tracks", "track", "INTEGER"),
+        ("ytm_tracks", "genre", "TEXT"),
+        ("ytm_albums", "genre", "TEXT"),
+        ("ytm_albums", "enriched_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("ytm_albums", "meta_version", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "ytm_albums",
+            "enrich_retry_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("ytm_artists", "enriched_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("ytm_artists", "meta_version", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !column_exists(pool, table, column).await? {
             let sql = format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, definition);
@@ -344,7 +403,65 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         .execute(pool)
         .await?;
 
+    backfill_ytm_catalog(pool).await?;
+
     tracing::info!("Database migrations completed");
+    Ok(())
+}
+
+/// Каталог YouTube Music появился вместе с колонками `year`/`track`. Старые
+/// треки теневой БД знают только названия артиста и альбома, поэтому для них
+/// создаются записи каталога с теми же id, что использует Subsonic-каталог.
+/// Операция идемпотентна: повторный запуск ничего не меняет.
+async fn backfill_ytm_catalog(pool: &SqlitePool) -> Result<()> {
+    let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT artist,
+                CASE WHEN album = '' THEN ? ELSE album END AS album_title,
+                COUNT(*), COALESCE(SUM(duration_ms), 0), MIN(created_at)
+         FROM ytm_tracks GROUP BY artist, album_title",
+    )
+    .bind(crate::ytm::NO_ALBUM)
+    .fetch_all(pool)
+    .await?;
+
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = pool.begin().await?;
+    for (artist, album, count, duration_ms, created) in rows {
+        let album_id = crate::ytm::album_id_for(&artist, &album);
+        let artist_id = crate::ytm::artist_id_for(&artist);
+        sqlx::query(
+            "INSERT INTO ytm_albums
+                 (album_id, browse_id, title, artist, artist_id, year, track_count,
+                  duration_ms, thumbnail, created_at, synced_at)
+             VALUES (?, '', ?, ?, ?, NULL, ?, ?, '', ?, ?)
+             ON CONFLICT (album_id) DO UPDATE SET
+                 track_count = excluded.track_count,
+                 duration_ms = excluded.duration_ms",
+        )
+        .bind(&album_id)
+        .bind(&album)
+        .bind(&artist)
+        .bind(&artist_id)
+        .bind(count)
+        .bind(duration_ms)
+        .bind(created)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO ytm_artists (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
+             VALUES (?, '', ?, '', '', ?, ?)
+             ON CONFLICT (artist_id) DO NOTHING",
+        )
+        .bind(&artist_id)
+        .bind(&artist)
+        .bind(created)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -575,5 +692,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tracks, 1);
+    }
+
+    #[tokio::test]
+    async fn mirrored_playlists_are_marked_and_isolated_from_local_ones() {
+        let pool = test_pool().await;
+        let columns: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('playlists')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(columns.iter().any(|(name,)| name == "synced_at"));
+        assert!(columns.iter().any(|(name,)| name == "remote_count"));
+
+        for (id, user) in [
+            ("ytm-pl-PL1", "u1"),
+            ("0123456789abcdef", "u1"),
+            ("ytm-pl-PL2", "u2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO playlists
+                     (playlist_id, name, owner, user_id, created_at, changed_at,
+                      synced_at, remote_count)
+                 VALUES (?, 'P', 'o', ?, 1, 1, 1, 3)",
+            )
+            .bind(id)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // The mirror query never reaches local playlists.
+        let mirrored: Vec<(String,)> = sqlx::query_as(
+            "SELECT playlist_id FROM playlists
+             WHERE user_id = ? AND playlist_id LIKE 'ytm-pl-%'",
+        )
+        .bind("u1")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mirrored, vec![("ytm-pl-PL1".to_string(),)]);
     }
 }

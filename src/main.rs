@@ -23,10 +23,14 @@ mod api;
 mod auth;
 mod config;
 mod db;
+mod error;
+mod genre;
 mod invites;
 mod lb;
 mod live;
 mod lyrics;
+mod outbox;
+mod providers;
 mod scanner;
 mod scrobble;
 mod streaming;
@@ -35,6 +39,14 @@ mod web;
 mod ytm;
 
 use config::Config;
+use std::sync::atomic::{AtomicBool, AtomicI64};
+
+#[derive(Default)]
+pub struct ScanState {
+    pub scanning: AtomicBool,
+    pub last_scan: AtomicI64,
+    pub last_scan_count: AtomicI64,
+}
 
 pub struct AppState {
     pub db: sqlx::SqlitePool,
@@ -43,6 +55,8 @@ pub struct AppState {
     /// Пользователи, чьи подборки ListenBrainz сейчас обновляются:
     /// getPlaylists и воркер не должны штурмить LB одной и той же задачей.
     pub lb_refreshing: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    pub scan_state: Arc<ScanState>,
+    pub hub: Arc<providers::Hub>,
 }
 
 #[tokio::main]
@@ -77,7 +91,10 @@ async fn main() -> Result<()> {
     {
         info!("YouTube Music traffic goes through {proxy}");
     }
-    let ytm = ytm::YtmState::new(config.ytm_proxy.as_deref())?;
+    let ytm = ytm::YtmState::new(
+        config.ytm_proxy.as_deref(),
+        config.ytm_sidecar_url.as_deref(),
+    )?;
     if config.ytm_enabled {
         if let Err(error) = tokio::fs::create_dir_all(&config.ytm_cache_dir).await {
             tracing::warn!(
@@ -87,36 +104,104 @@ async fn main() -> Result<()> {
         }
     }
 
+    let scan_state = Arc::new(ScanState::default());
+
+    // Create unified provider Hub
+    let hub = Arc::new(providers::Hub::new(
+        db.clone(),
+        Arc::new(ytm),
+        config.clone(),
+    ));
+
     let state = Arc::new(RwLock::new(AppState {
         db: db.clone(),
         config: config.clone(),
-        ytm: Arc::new(ytm),
+        ytm: hub.yt().ytm.clone(),
         lb_refreshing: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+        scan_state: scan_state.clone(),
+        hub: hub.clone(),
     }));
 
-    // Start the periodic scanner and the filesystem watcher in background.
-    let scanner_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(error) = scanner::run_scanner(scanner_state).await {
-            tracing::error!("Scanner error: {error}");
-        }
-    });
-    let watcher_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(error) = scanner::run_watcher(watcher_state).await {
-            tracing::error!("Watcher error: {error}");
-        }
-    });
-    // Очередь скробблов ListenBrainz: доставка истории с ретраями.
-    let sync_state = state.clone();
-    tokio::spawn(async move {
-        lb::run_sync_worker(sync_state).await;
-    });
-    // Рекомендации ListenBrainz: плейлисты createdfor и lb-radio.
-    let recs_state = state.clone();
-    tokio::spawn(async move {
-        lb::run_recs_worker(recs_state).await;
-    });
+    // Helper to spawn background tasks with auto-restart on panic/error
+    fn spawn_restarting<F, Fut>(name: &'static str, state: Arc<RwLock<AppState>>, task: F)
+    where
+        F: Fn(Arc<RwLock<AppState>>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            loop {
+                // We can't catch_unwind across await points, so we accept that
+                // panics in background tasks will crash that task only.
+                // The tokio::spawn will catch panics and we can restart.
+                let handle = tokio::spawn(task(state.clone()));
+                match handle.await {
+                    Ok(_) => {
+                        tracing::warn!("Background task '{}' exited. Restarting in 10s...", name);
+                    }
+                    Err(e) if e.is_panic() => {
+                        tracing::error!("Background task '{}' panicked: {}. Restarting in 10s...", name, e);
+                    }
+                    Err(e) => {
+                        tracing::error!("Background task '{}' error: {}. Restarting in 10s...", name, e);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+    }
+
+    // Wrap fallible tasks to convert Result to ()
+    async fn run_scanner_wrapped(state: Arc<RwLock<AppState>>) {
+        let _ = scanner::run_scanner(state).await;
+    }
+    async fn run_watcher_wrapped(state: Arc<RwLock<AppState>>) {
+        let _ = scanner::run_watcher(state).await;
+    }
+    async fn run_personal_sync_wrapped(state: Arc<RwLock<AppState>>) {
+        let (db, ytm, period) = {
+            let app = state.read().await;
+            (app.db.clone(), app.ytm.clone(), app.config.ytm_sync_secs)
+        };
+        ytm::run_personal_sync(
+            db,
+            ytm,
+            std::time::Duration::from_secs(period.clamp(60, 86_400)),
+        )
+        .await;
+    }
+
+    // Start background tasks with auto-restart on panic/error
+    spawn_restarting("scanner", state.clone(), run_scanner_wrapped);
+    spawn_restarting("watcher", state.clone(), run_watcher_wrapped);
+    spawn_restarting("lb_sync", state.clone(), lb::run_sync_worker);
+    spawn_restarting("lb_recs", state.clone(), lb::run_recs_worker);
+
+    // Period personal sync (likes, library playlists) for profiles with
+    // YouTube cookies.
+    let (ytm_enabled, ytm_sync_secs) = {
+        let app = state.read().await;
+        (app.config.ytm_enabled, app.config.ytm_sync_secs)
+    };
+    if ytm_enabled && ytm_sync_secs > 0 {
+        spawn_restarting("ytm_personal", state.clone(), run_personal_sync_wrapped);
+    }
+
+    // One-shot metadata backfill after META_VERSION changes. Ongoing
+    // enrichment is lazy (sync_album/sync_artist when a page is opened).
+    {
+        let (db, ytm) = {
+            let app = state.read().await;
+            (app.db.clone(), app.ytm.clone())
+        };
+        tokio::spawn(async move {
+            if let Err(error) = tokio::spawn(ytm::run_meta_reindex(db, ytm)).await {
+                tracing::error!("Meta backfill task failed: {error}");
+            }
+        });
+    }
+
+    // Outbox worker with auto-restart
+    spawn_restarting("outbox", state.clone(), outbox::run_outbox_worker);
 
     let protected = api::protected_routes()
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -134,7 +219,8 @@ async fn main() -> Result<()> {
         .merge(protected)
         .layer(CorsLayer::permissive())
         .with_state(state)
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn(error::catch_panic::catch_panic_middleware));
 
     let addr: SocketAddr = config.bind_addr.parse()?;
     info!("Listening on {addr}");

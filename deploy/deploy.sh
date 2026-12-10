@@ -23,10 +23,10 @@ HOST_URL="${HOST_URL:-}"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$DEPLOY_SSH")
 SCP=(scp -q -o BatchMode=yes -o ConnectTimeout=10)
 
-echo "==> 1/8 Сборка образа (Dockerfile: UI + musl-бинарник)"
+echo "==> 1/9 Сборка образа (Dockerfile: UI + musl-бинарник)"
 timeout 1800 docker build -f Dockerfile -t rustream:latest .
 
-echo "==> 2/8 Извлечение бинарника (UI встроен в бинарник через include_dir!)"
+echo "==> 2/9 Извлечение бинарника (UI встроен в бинарник через include_dir!)"
 container=$(docker create rustream:latest)
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 docker cp "$container:/usr/local/bin/rustream" ./rustream-binary
@@ -35,28 +35,35 @@ if [ "$size" -lt 5000000 ]; then
   echo "ОШИБКА: бинарник подозрительно мал ($size байт)." >&2
   exit 1
 fi
-tar -czf /tmp/rustream-static.tgz -C /tmp/rustream-static .
 
-echo "==> 3/8 Доставка бинарника"
+echo "==> 3/9 Доставка бинарника"
 "${SCP[@]}" rustream-binary "$DEPLOY_SSH:/tmp/rustream-binary"
 
-echo "==> 4/8 Резервная копия базы и остановка сервиса"
+echo "==> 4/9 Резервная копия базы и остановка сервиса"
 # The scripts run inside the container; stdin is the file, so no quoting hell.
 "${SSH[@]}" "pct exec $LXC_ID -- sh -s $RUSTREAM_DIR --keep-stopped" < deploy/backup-db.sh
 
-echo "==> 5/8 Установка бинарника (UI встроен, static не нужен)"
+echo "==> 5/9 Установка бинарника (UI встроен, static не нужен)"
 "${SSH[@]}" "pct push $LXC_ID /tmp/rustream-binary $RUSTREAM_DIR/rustream.new"
 "${SSH[@]}" "pct exec $LXC_ID -- sh -c 'mv $RUSTREAM_DIR/rustream.new $RUSTREAM_DIR/rustream && chmod +x $RUSTREAM_DIR/rustream && rm -rf $RUSTREAM_DIR/static'"
 
-echo "==> 6/8 yt-dlp для YouTube Music"
+echo "==> 6/9 yt-dlp для YouTube Music"
 "${SSH[@]}" "pct exec $LXC_ID -- sh -s $RUSTREAM_DIR" < deploy/setup-ytdlp.sh
 
-echo "==> 7/8 Запуск"
+echo "==> 7/9 ytmusicapi sidecar"
+tar czf ytm-sidecar.tar.gz --exclude=__pycache__ -C deploy ytm-sidecar
+"${SCP[@]}" ytm-sidecar.tar.gz "$DEPLOY_SSH:/tmp/ytm-sidecar.tar.gz"
+rm -f ytm-sidecar.tar.gz
+"${SSH[@]}" "pct push $LXC_ID /tmp/ytm-sidecar.tar.gz /tmp/ytm-sidecar.tar.gz"
+"${SSH[@]}" "pct exec $LXC_ID -- sh -c 'mkdir -p /opt/ytm-sidecar && tar xzf /tmp/ytm-sidecar.tar.gz -C /opt/ytm-sidecar --strip-components=1 && rm -f /tmp/ytm-sidecar.tar.gz'"
+"${SSH[@]}" "pct exec $LXC_ID -- sh -s /opt/ytm-sidecar $RUSTREAM_DIR/config.toml" < deploy/setup-ytm-sidecar.sh
+
+echo "==> 8/9 Запуск"
 "${SSH[@]}" "pct exec $LXC_ID -- systemctl start rustream"
 sleep 4
 "${SSH[@]}" "pct exec $LXC_ID -- systemctl --no-pager --lines=8 status rustream" || true
 
-echo "==> 8/8 Проверка"
+echo "==> 9/9 Проверка"
 sleep 2
 if [ -n "$HOST_URL" ]; then
   curl -fsS "$HOST_URL/api/health"; echo

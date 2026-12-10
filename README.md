@@ -128,6 +128,11 @@ ytm_enabled = true
 ytdlp_path = "yt-dlp"
 ytm_cache_dir = "cache/ytm"
 ytm_cache_max_mb = 1024
+# Метаданные и личная библиотека YouTube Music из sidecar (ytmusicapi):
+# жанры, треклисты, исполнители, плейлисты библиотеки и история. Без него
+# остаётся встроенный InnerTube, а плейлисты/история не синхронизируются.
+# ytm_sidecar_url = "http://127.0.0.1:8791"
+# ytm_sync_secs = 900   # сверка лайков и плейлистов библиотеки (0 — выкл)
 
 # Для кнопки «Подключить Last.fm» (необязательно)
 # lastfm_api_key = "..."

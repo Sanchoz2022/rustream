@@ -18,6 +18,7 @@ pub struct TrackInfo {
     pub artist: String,
     pub album: String,
     pub duration_ms: i64,
+    pub mbid: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -61,6 +62,7 @@ pub async fn track_info(db: &SqlitePool, _user_id: &str, track_id: &str) -> Opti
             artist,
             album,
             duration_ms,
+            mbid: None,
         });
     }
 
@@ -71,6 +73,7 @@ pub async fn track_info(db: &SqlitePool, _user_id: &str, track_id: &str) -> Opti
         artist: meta.artist,
         album: meta.album,
         duration_ms: meta.duration_ms,
+        mbid: None,
     })
 }
 
@@ -95,6 +98,7 @@ pub async fn track_info_resolved(
         artist: meta.artist,
         album: meta.album,
         duration_ms: meta.duration_ms,
+        mbid: None,
     })
 }
 
@@ -112,8 +116,8 @@ pub fn normalize_played_at(raw_time: i64, now: i64) -> i64 {
     seconds.min(now + 300)
 }
 
-/// submission=true: дедуп ±60с и запись в очередь ListenBrainz. Возвращает
-/// true, если запись легла в очередь (false — дубликат или скробблинг
+/// submission=true: дедуп ±60с и запись в outbox для ListenBrainz/Last.fm.
+/// Возвращает true, если запись легла в очередь (false — дубликат или скробблинг
 /// запрещён настройками пользователя).
 pub async fn queue_submission(
     db: &SqlitePool,
@@ -153,7 +157,47 @@ pub async fn queue_submission(
     .bind(played_at)
     .execute(db)
     .await?;
+
+    if result.rows_affected() > 0 {
+        // Also queue in outbox for reliable delivery
+        crate::outbox::queue_scrobble(
+            db, user_id, track_id, &info.artist, &info.title, &info.album, mbid.map(|s| s.to_string()), played_at, true
+        ).await?;
+    }
     Ok(result.rows_affected() > 0)
+}
+
+/// Queue a Now Playing (playing_now) event to outbox for ListenBrainz
+pub async fn queue_now_playing(
+    db: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    info: &TrackInfo,
+    played_at: i64,
+) -> Result<()> {
+    crate::outbox::queue_scrobble(
+        db, user_id, track_id, &info.artist, &info.title, &info.album, None, played_at, false
+    ).await
+}
+
+/// Queue a YT Music like/dislike to outbox
+pub async fn queue_ytm_like(
+    db: &SqlitePool,
+    user_id: &str,
+    video_id: &str,
+    liked: bool,
+) -> Result<()> {
+    crate::outbox::queue_ytm_like(db, user_id, video_id, liked).await
+}
+
+/// Queue a YT Music history entry to outbox
+pub async fn queue_ytm_history(
+    db: &SqlitePool,
+    user_id: &str,
+    video_id: &str,
+    played_at: i64,
+) -> Result<()> {
+    crate::outbox::queue_ytm_history(db, user_id, video_id, played_at).await
 }
 
 /// submission=false (Now Playing): в историю не пишем — клиентский предзагруз
@@ -357,7 +401,7 @@ fn http_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn scrobble_lastfm(
+pub async fn scrobble_lastfm(
     config: &Config,
     session_key: &str,
     track: &TrackInfo,
@@ -536,6 +580,7 @@ mod tests {
             artist: "French 79".into(),
             album: "Olympic".into(),
             duration_ms: 240_000,
+            mbid: None,
         };
 
         assert!(queue_submission(&pool, "u1", "ytm-abc", &info, 1_000, None)

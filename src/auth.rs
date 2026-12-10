@@ -14,8 +14,11 @@ use chacha20poly1305::{
 use md5::{Digest, Md5};
 use rand::RngCore;
 use serde::Serialize;
+use sha2::Sha256;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE: &str = "rustream_session";
 const SESSION_TTL_SECS: i64 = 60 * 60 * 24 * 90;
@@ -635,13 +638,50 @@ pub fn hash_password(password: &str) -> Result<String> {
         .map_err(|e| anyhow!("password hash error: {e}"))
 }
 
+/// Successful password checks, keyed by a hash of (stored hash, password).
+/// Argon2 is deliberately expensive (~300 ms) and Subsonic clients that use
+/// `p=`/Basic auth repeat the same credentials for every cover and track.
+/// Only successes are cached, and a password change produces a new stored
+/// hash, so an entry can never resurrect an old password.
+static VERIFY_CACHE: OnceLock<Mutex<HashMap<[u8; 32], Instant>>> = OnceLock::new();
+const VERIFY_CACHE_TTL: Duration = Duration::from_secs(600);
+const VERIFY_CACHE_MAX: usize = 256;
+
 pub fn verify_password(hash: &str, password: &str) -> bool {
+    let mut hasher = Sha256::new();
+    hasher.update(hash.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(password.as_bytes());
+    let key: [u8; 32] = hasher.finalize().into();
+
+    let cache = VERIFY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(entries) = cache.lock() {
+        if entries
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < VERIFY_CACHE_TTL)
+        {
+            return true;
+        }
+    }
+
     let Ok(parsed) = PasswordHash::new(hash) else {
         return false;
     };
-    Argon2::default()
+    let ok = Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
+        .is_ok();
+    if ok {
+        if let Ok(mut entries) = cache.lock() {
+            if entries.len() >= VERIFY_CACHE_MAX {
+                entries.retain(|_, at| at.elapsed() < VERIFY_CACHE_TTL);
+                if entries.len() >= VERIFY_CACHE_MAX {
+                    entries.clear();
+                }
+            }
+            entries.insert(key, Instant::now());
+        }
+    }
+    ok
 }
 
 pub async fn secret_key(pool: &SqlitePool) -> Result<[u8; 32]> {

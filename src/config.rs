@@ -31,6 +31,11 @@ pub struct Config {
     /// `http://host:3128`), used by both InnerTube requests and yt-dlp.
     #[serde(default)]
     pub ytm_proxy: Option<String>,
+    /// Base URL of the optional `ytmusicapi` sidecar (e.g.
+    /// `http://127.0.0.1:8791`). When set, album/artist metadata and genre
+    /// tags come from it; InnerTube stays as the fallback.
+    #[serde(default)]
+    pub ytm_sidecar_url: Option<String>,
     /// ListenBrainz API base URL. Only worth overriding for self-hosted
     /// MirrorBrainz-style deployments or tests.
     #[serde(default = "default_lb_url")]
@@ -46,6 +51,15 @@ pub struct Config {
     /// Период опроса очереди скробблов воркером ListenBrainz (секунды).
     #[serde(default = "default_scrobble_sync_secs")]
     pub scrobble_sync_secs: u64,
+    /// Как часто (в секундах) сервер сверяет лайки и плейлисты библиотеки
+    /// профилей с аккаунтами YouTube Music. Обмен идёт инкрементально, поэтому
+    /// запуск обычно стоит один запрос к библиотеке. 0 отключает сверку.
+    #[serde(default = "default_ytm_sync_secs")]
+    pub ytm_sync_secs: u64,
+}
+
+fn default_ytm_sync_secs() -> u64 {
+    900
 }
 
 fn default_lb_url() -> String {
@@ -100,10 +114,12 @@ impl Default for Config {
             ytm_cache_dir: default_ytm_cache_dir(),
             ytm_cache_max_mb: default_ytm_cache_max_mb(),
             ytm_proxy: None,
+            ytm_sidecar_url: None,
             listenbrainz_url: default_lb_url(),
             listenbrainz_service_token: None,
             recs_refresh_hours: default_recs_refresh_hours(),
             scrobble_sync_secs: default_scrobble_sync_secs(),
+            ytm_sync_secs: default_ytm_sync_secs(),
         }
     }
 }
@@ -141,8 +157,16 @@ pub fn load() -> Result<Config> {
     if let Ok(value) = std::env::var("RUSTREAM_YTM_PROXY") {
         config.ytm_proxy = Some(value).filter(|value| !value.trim().is_empty());
     }
+    if let Ok(value) = std::env::var("RUSTREAM_YTM_SIDECAR_URL") {
+        config.ytm_sidecar_url = Some(value).filter(|value| !value.trim().is_empty());
+    }
     if let Ok(value) = std::env::var("RUSTREAM_LISTENBRAINZ_TOKEN") {
         config.listenbrainz_service_token = Some(value).filter(|value| !value.trim().is_empty());
+    }
+    if let Ok(value) = std::env::var("RUSTREAM_YTM_SYNC_SECS") {
+        if let Ok(secs) = value.trim().parse() {
+            config.ytm_sync_secs = secs;
+        }
     }
     Ok(config)
 }
