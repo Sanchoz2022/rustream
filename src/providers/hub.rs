@@ -5,8 +5,6 @@ use super::*;
 use crate::config::Config;
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tracing::{debug, info, warn};
 
 pub struct Hub {
     local: Arc<LocalProvider>,
@@ -65,16 +63,15 @@ impl Hub {
         let local_limit = limit;
         let yt_limit = limit;
 
-        let (local_result, yt_result) = tokio::join!(
-            self.local.search(query, local_limit),
-            async {
+        let (local_result, yt_result) =
+            tokio::join!(self.local.search(query, local_limit), async {
                 // YT search with shorter timeout for better UX
                 tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    self.yt.search(query, yt_limit)
-                ).await
-            }
-        );
+                    self.yt.search(query, yt_limit),
+                )
+                .await
+            });
 
         let mut merged = SearchResult {
             artists: Vec::new(),
@@ -97,8 +94,12 @@ impl Hub {
         }
 
         // Deduplicate tracks by title+artist
-        merged.tracks.sort_by(|a, b| a.title.cmp(&b.title).then(a.artist.cmp(&b.artist)));
-        merged.tracks.dedup_by(|a, b| a.title == b.title && a.artist == b.artist);
+        merged
+            .tracks
+            .sort_by(|a, b| a.title.cmp(&b.title).then(a.artist.cmp(&b.artist)));
+        merged
+            .tracks
+            .dedup_by(|a, b| a.title == b.title && a.artist == b.artist);
 
         // Limit total results
         merged.tracks.truncate(limit);
@@ -145,7 +146,11 @@ impl Hub {
 
     pub async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>> {
         // Try local first, then YT
-        let local = self.local.top_songs(artist, count).await.unwrap_or_default();
+        let local = self
+            .local
+            .top_songs(artist, count)
+            .await
+            .unwrap_or_default();
         if local.len() >= count {
             return Ok(local);
         }
@@ -191,10 +196,7 @@ impl Hub {
     }
 
     pub async fn starred(&self, user_id: &str) -> ProviderResult<SearchResult> {
-        let (local, yt) = tokio::join!(
-            self.local.starred(user_id),
-            self.yt.starred(user_id)
-        );
+        let (local, yt) = tokio::join!(self.local.starred(user_id), self.yt.starred(user_id));
 
         let mut merged = SearchResult {
             artists: Vec::new(),
@@ -214,12 +216,19 @@ impl Hub {
         }
 
         // Sort tracks by created_at desc
-        merged.tracks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        merged
+            .tracks
+            .sort_by_key(|track| std::cmp::Reverse(track.created_at));
 
         Ok(merged)
     }
 
-    pub async fn album_list(&self, list_type: &str, size: usize, offset: usize) -> ProviderResult<Vec<Album>> {
+    pub async fn album_list(
+        &self,
+        list_type: &str,
+        size: usize,
+        offset: usize,
+    ) -> ProviderResult<Vec<Album>> {
         let (local, yt) = tokio::join!(
             self.local.album_list(list_type, size, offset),
             self.yt.album_list(list_type, size, offset)
@@ -235,10 +244,12 @@ impl Hub {
 
         // Sort based on list_type
         match list_type {
-            "newest" | "recent" => merged.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
-            "byYear" => merged.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))),
-            "alphabeticalByArtist" => merged.sort_by(|a, b| a.artist.cmp(&b.artist).then(a.name.cmp(&b.name))),
-            _ => merged.sort_by(|a, b| a.name.cmp(&b.name)),
+            "newest" | "recent" => merged.sort_by_key(|album| std::cmp::Reverse(album.created_at)),
+            "byYear" => merged.sort_by_key(|album| std::cmp::Reverse(album.year.unwrap_or(0))),
+            "alphabeticalByArtist" => {
+                merged.sort_by(|a, b| a.artist.cmp(&b.artist).then(a.name.cmp(&b.name)))
+            }
+            _ => merged.sort_by_key(|album| album.name.clone()),
         }
 
         merged.truncate(size);
@@ -292,7 +303,10 @@ mod tests {
         assert_eq!(artist.albums[0].track_count, 1);
 
         // Канонический `ytm-album-…` и промежуточный `yt:album-…` — один альбом.
-        let legacy = format!("yt:album-{}", album_id.trim_start_matches(crate::ytm::ALBUM_PREFIX));
+        let legacy = format!(
+            "yt:album-{}",
+            album_id.trim_start_matches(crate::ytm::ALBUM_PREFIX)
+        );
         assert_eq!(hub.album(&album_id).await.unwrap().id, album_id);
         assert_eq!(hub.album(&legacy).await.unwrap().id, album_id);
     }

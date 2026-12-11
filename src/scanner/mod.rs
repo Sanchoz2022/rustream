@@ -1,8 +1,8 @@
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
@@ -103,7 +103,10 @@ pub async fn scan_all(state: Arc<RwLock<AppState>>) -> Result<()> {
     {
         let s = state.read().await;
         s.scan_state.scanning.store(false, Ordering::SeqCst);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         s.scan_state.last_scan.store(now, Ordering::SeqCst);
         // Get the track count after scan
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks")
@@ -323,7 +326,12 @@ async fn process_cue_image(
         .title
         .clone()
         .filter(|title| !title.trim().is_empty())
-        .or_else(|| tag_data.album.clone().filter(|album| !album.trim().is_empty()));
+        .or_else(|| {
+            tag_data
+                .album
+                .clone()
+                .filter(|album| !album.trim().is_empty())
+        });
     let album_title = match cue_or_tag_album {
         Some(album) if !is_junk_album(&album, root) => album,
         _ if has_album_folder(root, &image_path) => dir_title,
@@ -949,10 +957,7 @@ mod tests {
         // Artist/track.flac: there is an artist folder but no album folder.
         let two_levels = root.join("Nagart/Чужак.flac");
         assert_eq!(resolve_dir_artist(root, &two_levels), "Nagart");
-        assert_eq!(
-            parse_album_dir("Nagart"),
-            (None, "Nagart".to_string())
-        );
+        assert_eq!(parse_album_dir("Nagart"), (None, "Nagart".to_string()));
     }
 
     #[test]
@@ -982,8 +987,13 @@ mod tests {
         // The album id includes the artist, so "Singles" never collides.
         let nagart = generate_id(&format!("artist:{}", "nagart"));
         let other = generate_id(&format!("artist:{}", "other"));
-        let nagart_singles = generate_id(&format!("album:{}:{}", nagart, SINGLES_ALBUM.to_lowercase()));
-        let other_singles = generate_id(&format!("album:{}:{}", other, SINGLES_ALBUM.to_lowercase()));
+        let nagart_singles = generate_id(&format!(
+            "album:{}:{}",
+            nagart,
+            SINGLES_ALBUM.to_lowercase()
+        ));
+        let other_singles =
+            generate_id(&format!("album:{}:{}", other, SINGLES_ALBUM.to_lowercase()));
         assert_ne!(nagart_singles, other_singles);
     }
 }

@@ -1,18 +1,17 @@
 //! YouTube Music provider implementation with circuit breaker, timeout, and semaphore.
 
 use super::*;
-use crate::ytm::{self, YtmState, TrackMeta, YtmAlbum, YtmArtist};
 use crate::config::Config;
 use crate::scrobble;
+use crate::ytm::{self, TrackMeta, YtmAlbum, YtmArtist, YtmState};
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, warn};
 
-const YT_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 const YT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const YT_MAX_CONCURRENT: usize = 10;
 const CIRCUIT_THRESHOLD: u32 = 5;
@@ -61,10 +60,16 @@ impl YtProvider {
         Fut: std::future::Future<Output = ProviderResult<T>>,
     {
         if self.circuit.is_open().await {
-            return Err(ProviderError::CircuitOpen("YouTube Music circuit breaker open".into()));
+            return Err(ProviderError::CircuitOpen(
+                "YouTube Music circuit breaker open".into(),
+            ));
         }
 
-        let _permit = self.semaphore.acquire().await.map_err(|_| ProviderError::Internal("Semaphore closed".into()))?;
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| ProviderError::Internal("Semaphore closed".into()))?;
 
         let result = timeout(YT_DEFAULT_TIMEOUT, f()).await;
 
@@ -79,7 +84,9 @@ impl YtProvider {
             }
             Err(_) => {
                 self.circuit.record_failure().await;
-                Err(ProviderError::Timeout("YouTube Music request timed out".into()))
+                Err(ProviderError::Timeout(
+                    "YouTube Music request timed out".into(),
+                ))
             }
         }
     }
@@ -90,7 +97,7 @@ impl YtProvider {
             .map_err(|e| ProviderError::Upstream(e.to_string()))
     }
 
-    fn track_meta_to_track(&self, meta: &TrackMeta, starred: bool) -> Track {
+    fn track_meta_to_track(&self, meta: &TrackMeta, _starred: bool) -> Track {
         Track {
             id: self.make_track_id(&meta.video_id),
             title: meta.title.clone(),
@@ -138,7 +145,11 @@ impl YtProvider {
             name: artist.name.clone(),
             album_count: 0, // Will be filled by caller
             cover_art: artist.artist_id.clone(),
-            artist_image_url: if artist.thumbnail.is_empty() { None } else { Some(artist.thumbnail.clone()) },
+            artist_image_url: if artist.thumbnail.is_empty() {
+                None
+            } else {
+                Some(artist.thumbnail.clone())
+            },
             albums: vec![],
         }
     }
@@ -151,31 +162,41 @@ const YTM_ARTIST_NAME: &str = "YouTube Music";
 impl Provider for YtProvider {
     async fn search(&self, query: &str, limit: usize) -> ProviderResult<SearchResult> {
         if !self.config.ytm_enabled {
-            return Ok(SearchResult { artists: vec![], albums: vec![], tracks: vec![] });
-        }
-
-        let result = self.execute_with_circuit(|| async {
-            let tracks = ytm::search_shadow_songs(&self.db, query, limit)
-                .await
-                .map_err(|e| ProviderError::Upstream(e.to_string()))?;
-
-            let mut search_tracks = Vec::new();
-            for song in tracks {
-                let meta = self.ensure_meta(&song.video_id, "").await?;
-                search_tracks.push(self.track_meta_to_track(&meta, false));
-            }
-
-            Ok(SearchResult {
+            return Ok(SearchResult {
                 artists: vec![],
                 albums: vec![],
-                tracks: search_tracks,
+                tracks: vec![],
+            });
+        }
+
+        let result = self
+            .execute_with_circuit(|| async {
+                let tracks = ytm::search_shadow_songs(&self.db, query, limit)
+                    .await
+                    .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+
+                let mut search_tracks = Vec::new();
+                for song in tracks {
+                    let meta = self.ensure_meta(&song.video_id, "").await?;
+                    search_tracks.push(self.track_meta_to_track(&meta, false));
+                }
+
+                Ok(SearchResult {
+                    artists: vec![],
+                    albums: vec![],
+                    tracks: search_tracks,
+                })
             })
-        }).await;
+            .await;
 
         // On error, return empty result instead of failing (graceful degradation)
         result.or_else(|e| {
             warn!("YT search failed: {}", e);
-            Ok(SearchResult { artists: vec![], albums: vec![], tracks: vec![] })
+            Ok(SearchResult {
+                artists: vec![],
+                albums: vec![],
+                tracks: vec![],
+            })
         })
     }
 
@@ -189,11 +210,15 @@ impl Provider for YtProvider {
 
         // Обновляем альбом из YT Music, но без сети и побочного сервиса
         // открываем то, что уже лежит в теневой БД.
-        let refreshed = self.execute_with_circuit(|| async {
-            Ok::<bool, ProviderError>(
-                ytm::sync_album(&self.ytm, &self.db, &album_id).await.is_some(),
-            )
-        }).await?;
+        let refreshed = self
+            .execute_with_circuit(|| async {
+                Ok::<bool, ProviderError>(
+                    ytm::sync_album(&self.ytm, &self.db, &album_id)
+                        .await
+                        .is_some(),
+                )
+            })
+            .await?;
         debug!("YT album {} refreshed: {}", album_id, refreshed);
 
         let ytm_album = ytm::album_by_id(&self.db, &album_id)
@@ -205,21 +230,24 @@ impl Provider for YtProvider {
             .map_err(|e| ProviderError::Upstream(e.to_string()))?;
 
         let mut album = self.ytm_album_to_album(&ytm_album);
-        album.tracks = tracks.into_iter().map(|t| {
-            let meta = TrackMeta {
-                video_id: t.video_id,
-                title: t.title,
-                artist: t.artist,
-                album: t.album,
-                duration_ms: t.duration_secs * 1000,
-                thumbnail: t.thumbnail,
-                created_at: t.created_at,
-                year: t.year,
-                genre: t.genre,
-                track: t.track,
-            };
-            self.track_meta_to_track(&meta, false)
-        }).collect();
+        album.tracks = tracks
+            .into_iter()
+            .map(|t| {
+                let meta = TrackMeta {
+                    video_id: t.video_id,
+                    title: t.title,
+                    artist: t.artist,
+                    album: t.album,
+                    duration_ms: t.duration_secs * 1000,
+                    thumbnail: t.thumbnail,
+                    created_at: t.created_at,
+                    year: t.year,
+                    genre: t.genre,
+                    track: t.track,
+                };
+                self.track_meta_to_track(&meta, false)
+            })
+            .collect();
 
         Ok(album)
     }
@@ -250,11 +278,15 @@ impl Provider for YtProvider {
 
         // Обновляем артиста из YT Music; без сети отдаём то, что уже
         // накопилось в теневой БД.
-        let refreshed = self.execute_with_circuit(|| async {
-            Ok::<bool, ProviderError>(
-                ytm::sync_artist(&self.ytm, &self.db, &artist_id).await.is_some(),
-            )
-        }).await?;
+        let refreshed = self
+            .execute_with_circuit(|| async {
+                Ok::<bool, ProviderError>(
+                    ytm::sync_artist(&self.ytm, &self.db, &artist_id)
+                        .await
+                        .is_some(),
+                )
+            })
+            .await?;
         debug!("YT artist {} refreshed: {}", artist_id, refreshed);
 
         let albums = ytm::albums_by_artist(&self.db, &artist_id)
@@ -267,10 +299,7 @@ impl Provider for YtProvider {
                 return Err(ProviderError::NotFound("Artist not found".into()));
             }
             None => {
-                let name = albums
-                    .first()
-                    .map(|a| a.artist.clone())
-                    .unwrap_or_default();
+                let name = albums.first().map(|a| a.artist.clone()).unwrap_or_default();
                 YtmArtist {
                     artist_id: artist_id.clone(),
                     browse_id: String::new(),
@@ -302,7 +331,12 @@ impl Provider for YtProvider {
         Ok(self.track_meta_to_track(&meta, false))
     }
 
-    async fn stream(&self, id: &str, user_id: &str, headers: &HeaderMap) -> ProviderResult<Response> {
+    async fn stream(
+        &self,
+        id: &str,
+        user_id: &str,
+        headers: &HeaderMap,
+    ) -> ProviderResult<Response> {
         if !self.config.ytm_enabled {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
@@ -312,10 +346,18 @@ impl Provider for YtProvider {
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
 
         self.execute_with_circuit(|| async {
-            ytm::serve_stream(&self.ytm, &self.db, &self.config, user_id, &video_id, headers)
-                .await
-                .map_err(|e| ProviderError::Upstream(e.to_string()))
-        }).await
+            ytm::serve_stream(
+                &self.ytm,
+                &self.db,
+                &self.config,
+                user_id,
+                &video_id,
+                headers,
+            )
+            .await
+            .map_err(|e| ProviderError::Upstream(e.to_string()))
+        })
+        .await
     }
 
     async fn like(&self, id: &str, user_id: &str, on: bool) -> ProviderResult<()> {
@@ -335,7 +377,7 @@ impl Provider for YtProvider {
         if on {
             sqlx::query(
                 "INSERT OR IGNORE INTO stars (user_id, item_id, item_type, created_at)
-                 VALUES (?, ?, 'track', ?)"
+                 VALUES (?, ?, 'track', ?)",
             )
             .bind(user_id)
             .bind(&track_id)
@@ -357,7 +399,8 @@ impl Provider for YtProvider {
         }
 
         // Queue YT Music like/dislike via outbox
-        crate::scrobble::queue_ytm_like(&self.db, user_id, &video_id, on).await
+        crate::scrobble::queue_ytm_like(&self.db, user_id, &video_id, on)
+            .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         Ok(())
@@ -390,17 +433,26 @@ impl Provider for YtProvider {
         .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         // Queue YT Music history and ListenBrainz/Last.fm via outbox
-        crate::scrobble::queue_submission(&self.db, user_id, &track_id, &scrobble::TrackInfo {
-            artist: meta.artist,
-            title: meta.title,
-            album: meta.album,
-            duration_ms: meta.duration_ms,
-            mbid: None,
-        }, played_at, None).await
+        crate::scrobble::queue_submission(
+            &self.db,
+            user_id,
+            &track_id,
+            &scrobble::TrackInfo {
+                artist: meta.artist,
+                title: meta.title,
+                album: meta.album,
+                duration_ms: meta.duration_ms,
+                mbid: None,
+            },
+            played_at,
+            None,
+        )
+        .await
         .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         // Also queue YT Music history update
-        crate::scrobble::queue_ytm_history(&self.db, user_id, &video_id, played_at).await
+        crate::scrobble::queue_ytm_history(&self.db, user_id, &video_id, played_at)
+            .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         Ok(())
@@ -412,11 +464,14 @@ impl Provider for YtProvider {
         }
 
         // Search for artist and get their top tracks
-        let tracks = self.execute_with_circuit(|| async {
-            ytm::search_shadow_songs(&self.db, artist, count * 2)
-                .await
-                .map_err(|e| ProviderError::Upstream(e.to_string()))
-        }).await.unwrap_or_default();
+        let tracks = self
+            .execute_with_circuit(|| async {
+                ytm::search_shadow_songs(&self.db, artist, count * 2)
+                    .await
+                    .map_err(|e| ProviderError::Upstream(e.to_string()))
+            })
+            .await
+            .unwrap_or_default();
 
         let mut result = Vec::new();
         for song in tracks.into_iter().take(count) {
@@ -437,13 +492,16 @@ impl Provider for YtProvider {
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", seed_id)))?;
 
         // Get radio/next tracks from YT Music (fallback to search for now)
-        let tracks = self.execute_with_circuit(|| async {
-            let meta = self.ensure_meta(&video_id, "").await?;
-            // Use search for similar tracks based on artist
-            crate::ytm::search_shadow_songs(&self.db, &meta.artist, count * 2)
-                .await
-                .map_err(|e| ProviderError::Upstream(e.to_string()))
-        }).await.unwrap_or_default();
+        let tracks = self
+            .execute_with_circuit(|| async {
+                let meta = self.ensure_meta(&video_id, "").await?;
+                // Use search for similar tracks based on artist
+                crate::ytm::search_shadow_songs(&self.db, &meta.artist, count * 2)
+                    .await
+                    .map_err(|e| ProviderError::Upstream(e.to_string()))
+            })
+            .await
+            .unwrap_or_default();
 
         let mut result = Vec::new();
         for song in tracks.into_iter().take(count) {
@@ -461,7 +519,7 @@ impl Provider for YtProvider {
 
         // Get random tracks from shadow DB, excluding disliked
         let disliked: HashSet<String> = sqlx::query_scalar(
-            "SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track'"
+            "SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track'",
         )
         .bind(user_id)
         .fetch_all(&self.db)
@@ -507,12 +565,16 @@ impl Provider for YtProvider {
 
     async fn starred(&self, user_id: &str) -> ProviderResult<SearchResult> {
         if !self.config.ytm_enabled {
-            return Ok(SearchResult { artists: vec![], albums: vec![], tracks: vec![] });
+            return Ok(SearchResult {
+                artists: vec![],
+                albums: vec![],
+                tracks: vec![],
+            });
         }
 
         let starred_ids: Vec<String> = sqlx::query_scalar(
             "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track'
-             AND (item_id LIKE 'ytm-%' OR item_id LIKE 'yt:%')"
+             AND (item_id LIKE 'ytm-%' OR item_id LIKE 'yt:%')",
         )
         .bind(user_id)
         .fetch_all(&self.db)
@@ -522,17 +584,30 @@ impl Provider for YtProvider {
         let mut tracks = Vec::new();
         for id in starred_ids {
             // Канонический id — `ytm-<video>`; `yt:<video>` писали промежуточные сборки.
-            let Some(canonical) = ytm::canonical_id(&id) else { continue };
-            let Some(video_id) = ytm::video_id(&canonical) else { continue };
+            let Some(canonical) = ytm::canonical_id(&id) else {
+                continue;
+            };
+            let Some(video_id) = ytm::video_id(&canonical) else {
+                continue;
+            };
             if let Ok(meta) = self.ensure_meta(video_id, user_id).await {
                 tracks.push(self.track_meta_to_track(&meta, true));
             }
         }
 
-        Ok(SearchResult { artists: vec![], albums: vec![], tracks })
+        Ok(SearchResult {
+            artists: vec![],
+            albums: vec![],
+            tracks,
+        })
     }
 
-    async fn album_list(&self, list_type: &str, size: usize, offset: usize) -> ProviderResult<Vec<Album>> {
+    async fn album_list(
+        &self,
+        list_type: &str,
+        size: usize,
+        offset: usize,
+    ) -> ProviderResult<Vec<Album>> {
         if !self.config.ytm_enabled {
             return Ok(vec![]);
         }
@@ -542,7 +617,11 @@ impl Provider for YtProvider {
             return Ok(vec![]);
         }
 
-        let order = if list_type == "newest" { "created_at DESC" } else { "title COLLATE NOCASE" };
+        let order = if list_type == "newest" {
+            "created_at DESC"
+        } else {
+            "title COLLATE NOCASE"
+        };
 
         let rows: Vec<(String, String, String, String, i64, i64, i64, Option<String>, i64)> = sqlx::query_as(&format!(
             "SELECT album_id, title, artist, artist_id, track_count, duration_ms, COALESCE(year, 0), genre, created_at
@@ -558,24 +637,27 @@ impl Provider for YtProvider {
         .await
         .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
-        Ok(rows.into_iter().map(|(id, title, artist, artist_id, count, duration, year, genre, created)| {
-            Album {
-                id: self.make_album_id(&artist, &title),
-                name: title,
-                artist: artist.clone(),
-                artist_id: if artist_id.is_empty() {
-                    self.make_artist_id(YTM_ARTIST_NAME)
-                } else {
-                    self.make_artist_id(&artist_id)
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, title, artist, artist_id, count, duration, year, genre, created)| Album {
+                    id: self.make_album_id(&artist, &title),
+                    name: title,
+                    artist: artist.clone(),
+                    artist_id: if artist_id.is_empty() {
+                        self.make_artist_id(YTM_ARTIST_NAME)
+                    } else {
+                        self.make_artist_id(&artist_id)
+                    },
+                    track_count: count,
+                    duration_secs: duration / 1000,
+                    year: if year == 0 { None } else { Some(year) },
+                    genre,
+                    cover_art: id,
+                    created_at: created,
+                    tracks: vec![],
                 },
-                track_count: count,
-                duration_secs: duration / 1000,
-                year: if year == 0 { None } else { Some(year) },
-                genre,
-                cover_art: id,
-                created_at: created,
-                tracks: vec![],
-            }
-        }).collect())
+            )
+            .collect())
     }
 }

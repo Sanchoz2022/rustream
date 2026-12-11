@@ -139,10 +139,18 @@ async fn main() -> Result<()> {
                         tracing::warn!("Background task '{}' exited. Restarting in 10s...", name);
                     }
                     Err(e) if e.is_panic() => {
-                        tracing::error!("Background task '{}' panicked: {}. Restarting in 10s...", name, e);
+                        tracing::error!(
+                            "Background task '{}' panicked: {}. Restarting in 10s...",
+                            name,
+                            e
+                        );
                     }
                     Err(e) => {
-                        tracing::error!("Background task '{}' error: {}. Restarting in 10s...", name, e);
+                        tracing::error!(
+                            "Background task '{}' error: {}. Restarting in 10s...",
+                            name,
+                            e
+                        );
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -220,7 +228,9 @@ async fn main() -> Result<()> {
         .layer(CorsLayer::permissive())
         .with_state(state)
         .layer(TraceLayer::new_for_http())
-        .layer(axum::middleware::from_fn(error::catch_panic::catch_panic_middleware));
+        .layer(axum::middleware::from_fn(
+            error::catch_panic::catch_panic_middleware,
+        ));
 
     let addr: SocketAddr = config.bind_addr.parse()?;
     info!("Listening on {addr}");

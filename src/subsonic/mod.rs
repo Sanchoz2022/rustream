@@ -16,8 +16,8 @@ use axum::{
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
 
@@ -708,18 +708,22 @@ async fn get_artist(
         Err(e) => return fail(70, &e.to_string()),
     };
 
-    let albums: Vec<Value> = artist.albums.into_iter().map(|a| {
-        album_json(
-            &a.id,
-            &a.name,
-            &a.artist,
-            &a.artist_id,
-            a.track_count,
-            a.duration_secs,
-            a.year,
-            a.created_at,
-        )
-    }).collect();
+    let albums: Vec<Value> = artist
+        .albums
+        .into_iter()
+        .map(|a| {
+            album_json(
+                &a.id,
+                &a.name,
+                &a.artist,
+                &a.artist_id,
+                a.track_count,
+                a.duration_secs,
+                a.year,
+                a.created_at,
+            )
+        })
+        .collect();
 
     ok(json!({
         "artist": {
@@ -1006,27 +1010,31 @@ async fn get_album(
         starred_ids(&db, &user.user_id, "track").await
     };
 
-    let songs: Vec<Value> = album.tracks.into_iter().map(|t| {
-        let starred = star_map.contains(&t.id);
-        song_json(
-            &t.id,
-            &t.title,
-            &t.album,
-            &t.album_id,
-            &t.artist,
-            &t.artist_id,
-            t.track_number,
-            t.year,
-            t.duration_secs,
-            t.bitrate,
-            t.size.unwrap_or(0),
-            &t.suffix,
-            &t.content_type,
-            "",
-            t.created_at,
-            starred,
-        )
-    }).collect();
+    let songs: Vec<Value> = album
+        .tracks
+        .into_iter()
+        .map(|t| {
+            let starred = star_map.contains(&t.id);
+            song_json(
+                &t.id,
+                &t.title,
+                &t.album,
+                &t.album_id,
+                &t.artist,
+                &t.artist_id,
+                t.track_number,
+                t.year,
+                t.duration_secs,
+                t.bitrate,
+                t.size.unwrap_or(0),
+                &t.suffix,
+                &t.content_type,
+                "",
+                t.created_at,
+                starred,
+            )
+        })
+        .collect();
 
     ok(json!({
         "album": {
@@ -1773,7 +1781,6 @@ async fn get_similar_songs(
 // Search
 // ---------------------------------------------------------------------------
 
-
 // New unified search using Provider Hub
 async fn search3_new(
     State(state): State<Arc<RwLock<AppState>>>,
@@ -1808,44 +1815,54 @@ async fn search3_new(
         starred_ids(&db, &user.user_id, "track").await
     };
 
-    let artists: Vec<Value> = search_result.artists.into_iter().map(|a| {
-        artist_json(&a.id, &a.name, a.album_count)
-    }).collect();
+    let artists: Vec<Value> = search_result
+        .artists
+        .into_iter()
+        .map(|a| artist_json(&a.id, &a.name, a.album_count))
+        .collect();
 
-    let albums: Vec<Value> = search_result.albums.into_iter().map(|a| {
-        album_json(
-            &a.id,
-            &a.name,
-            &a.artist,
-            &a.artist_id,
-            a.track_count,
-            a.duration_secs,
-            a.year,
-            a.created_at,
-        )
-    }).collect();
+    let albums: Vec<Value> = search_result
+        .albums
+        .into_iter()
+        .map(|a| {
+            album_json(
+                &a.id,
+                &a.name,
+                &a.artist,
+                &a.artist_id,
+                a.track_count,
+                a.duration_secs,
+                a.year,
+                a.created_at,
+            )
+        })
+        .collect();
 
-    let tracks: Vec<Value> = search_result.tracks.into_iter().map(|t| {
-        let starred = star_map.contains(&t.id);
-        song_json(
-            &t.id,
-            &t.title,
-            &t.album,
-            &t.album_id,
-            &t.artist,
-            &t.artist_id,
-            t.track_number,
-            t.year,
-            t.duration_secs,
-            t.bitrate,
-            t.size.unwrap_or(0),
-            &t.suffix,
-            &t.content_type,
-            "",
-            t.created_at,
-            starred,
-        )
-    }).collect();
+    let tracks: Vec<Value> = search_result
+        .tracks
+        .into_iter()
+        .map(|t| {
+            let starred = star_map.contains(&t.id);
+            song_json(
+                &t.id,
+                &t.title,
+                &t.album,
+                &t.album_id,
+                &t.artist,
+                &t.artist_id,
+                t.track_number,
+                t.year,
+                t.duration_secs,
+                t.bitrate,
+                t.size.unwrap_or(0),
+                &t.suffix,
+                &t.content_type,
+                "",
+                t.created_at,
+                starred,
+            )
+        })
+        .collect();
 
     let result = json!({
         "artist": artists,
@@ -2249,7 +2266,7 @@ async fn get_genres(
         .into_iter()
         .map(|(name, (albums, songs))| (name, albums, songs))
         .collect();
-    genres.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    genres.sort_by_key(|genre| genre.0.to_lowercase());
 
     let genres: Vec<Value> = genres
         .into_iter()
@@ -2835,7 +2852,10 @@ async fn update_playlist(
         return fail(10, "Required parameter playlistId is missing");
     };
     if playlist_id.starts_with(crate::ytm::PLAYLIST_PREFIX) {
-        return fail(50, "Playlist is a read-only mirror of the YouTube Music library");
+        return fail(
+            50,
+            "Playlist is a read-only mirror of the YouTube Music library",
+        );
     }
 
     let owner: Option<(Option<String>,)> =
@@ -2937,7 +2957,10 @@ async fn delete_playlist(
         return fail(10, "Required parameter id is missing");
     };
     if id.starts_with(crate::ytm::PLAYLIST_PREFIX) {
-        return fail(50, "Playlist is a read-only mirror of the YouTube Music library");
+        return fail(
+            50,
+            "Playlist is a read-only mirror of the YouTube Music library",
+        );
     }
     let db = pool(&state).await;
     let owner: Option<(Option<String>,)> =
@@ -3003,13 +3026,15 @@ async fn set_star(
             // For albums/artists, just update local stars table
             let db = hub.local().db.clone();
             if star {
-                sqlx::query("DELETE FROM dislikes WHERE user_id = ? AND item_id = ? AND item_type = ?")
-                    .bind(user_id)
-                    .bind(id)
-                    .bind(item_type)
-                    .execute(&db)
-                    .await
-                    .ok();
+                sqlx::query(
+                    "DELETE FROM dislikes WHERE user_id = ? AND item_id = ? AND item_type = ?",
+                )
+                .bind(user_id)
+                .bind(id)
+                .bind(item_type)
+                .execute(&db)
+                .await
+                .ok();
                 sqlx::query(
                     "INSERT OR REPLACE INTO stars (user_id, item_id, item_type, created_at) VALUES (?, ?, ?, ?)",
                 )
@@ -3021,13 +3046,15 @@ async fn set_star(
                 .await
                 .ok();
             } else {
-                sqlx::query("DELETE FROM stars WHERE user_id = ? AND item_id = ? AND item_type = ?")
-                    .bind(user_id)
-                    .bind(id)
-                    .bind(item_type)
-                    .execute(&db)
-                    .await
-                    .ok();
+                sqlx::query(
+                    "DELETE FROM stars WHERE user_id = ? AND item_id = ? AND item_type = ?",
+                )
+                .bind(user_id)
+                .bind(id)
+                .bind(item_type)
+                .execute(&db)
+                .await
+                .ok();
             }
         }
     }

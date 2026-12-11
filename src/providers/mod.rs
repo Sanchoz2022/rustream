@@ -11,10 +11,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio_util::io::ReaderStream;
-use tracing;
 
-use crate::ytm::{YtmState, TrackMeta};
+use crate::ytm::YtmState;
 
 pub const LOCAL_PREFIX: &str = "l:";
 pub const YT_PREFIX: &str = "yt:";
@@ -73,16 +71,6 @@ pub struct SearchResult {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug)]
-pub struct ByteStream {
-    pub stream: ReaderStream<tokio::fs::File>,
-    pub content_type: String,
-    pub content_length: Option<u64>,
-    pub accept_ranges: bool,
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("Not found: {0}")]
@@ -121,14 +109,24 @@ pub trait Provider: Send + Sync {
     async fn album(&self, id: &str) -> ProviderResult<Album>;
     async fn artist(&self, id: &str) -> ProviderResult<Artist>;
     async fn track(&self, id: &str) -> ProviderResult<Track>;
-    async fn stream(&self, id: &str, user_id: &str, headers: &HeaderMap) -> ProviderResult<Response>;
+    async fn stream(
+        &self,
+        id: &str,
+        user_id: &str,
+        headers: &HeaderMap,
+    ) -> ProviderResult<Response>;
     async fn like(&self, id: &str, user_id: &str, on: bool) -> ProviderResult<()>;
     async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()>;
     async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>>;
     async fn similar_songs(&self, seed_id: &str, count: usize) -> ProviderResult<Vec<Track>>;
     async fn random_songs(&self, count: usize, user_id: &str) -> ProviderResult<Vec<Track>>;
     async fn starred(&self, user_id: &str) -> ProviderResult<SearchResult>;
-    async fn album_list(&self, list_type: &str, size: usize, offset: usize) -> ProviderResult<Vec<Album>>;
+    async fn album_list(
+        &self,
+        list_type: &str,
+        size: usize,
+        offset: usize,
+    ) -> ProviderResult<Vec<Album>>;
 }
 
 /// Circuit breaker state for external providers
@@ -178,10 +176,10 @@ impl CircuitBreaker {
     }
 }
 
+pub mod hub;
 pub mod local;
 pub mod yt;
-pub mod hub;
 
+pub use hub::Hub;
 pub use local::LocalProvider;
 pub use yt::YtProvider;
-pub use hub::Hub;

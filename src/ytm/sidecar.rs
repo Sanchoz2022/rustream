@@ -253,12 +253,7 @@ impl Sidecar {
     }
 
     /// Поставить оценку (`LIKE`, `DISLIKE` или `INDIFFERENT`).
-    pub async fn rate_song(
-        &self,
-        cookies: &[Cookie],
-        video_id: &str,
-        rating: &str,
-    ) -> Result<()> {
+    pub async fn rate_song(&self, cookies: &[Cookie], video_id: &str, rating: &str) -> Result<()> {
         self.post_auth(
             "/rate",
             cookies,

@@ -2,6 +2,8 @@
 //! cookies, and every search, stream and cache entry is keyed by user id.
 //! Nothing a user does with YouTube Music is visible to or reusable by others.
 
+#![allow(clippy::type_complexity)]
+
 pub mod cookies;
 pub mod innertube;
 pub mod sidecar;
@@ -453,11 +455,7 @@ pub async fn search_shadow(
 }
 
 /// Returns raw Song structs for internal use (providers, etc.).
-pub async fn search_shadow_songs(
-    db: &SqlitePool,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<Song>> {
+pub async fn search_shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<Song>> {
     shadow_songs(db, query, limit).await
 }
 
@@ -694,13 +692,9 @@ pub async fn run_personal_sync(db: SqlitePool, state: Arc<YtmState>, period: Dur
                         .filter_map(|key| summary.get(key).and_then(Value::as_u64))
                         .sum::<u64>();
                     if changed > 0 {
-                        tracing::info!(
-                            "YouTube Music: плейлисты {user_id} сверены: {summary}"
-                        );
+                        tracing::info!("YouTube Music: плейлисты {user_id} сверены: {summary}");
                     } else {
-                        tracing::debug!(
-                            "YouTube Music: плейлисты {user_id} сверены: {summary}"
-                        );
+                        tracing::debug!("YouTube Music: плейлисты {user_id} сверены: {summary}");
                     }
                 }
                 Ok(None) => {}
@@ -815,11 +809,8 @@ async fn sync_playlists_with(
             continue;
         }
         let id = format!("{PLAYLIST_PREFIX}{}", reference.playlist_id);
-        let needs_refresh = playlist_needs_refresh(
-            existing.get(&id).copied(),
-            reference.count,
-            now,
-        );
+        let needs_refresh =
+            playlist_needs_refresh(existing.get(&id).copied(), reference.count, now);
         if !needs_refresh {
             skipped += 1;
             continue;
@@ -1018,6 +1009,7 @@ pub async fn history(db: &SqlitePool, user_id: &str, limit: usize) -> Result<Vec
 /// and the Live queue so every client sees the same fields. Альбом и артист
 /// получают виртуальные id, чтобы мобильные клиенты могли открыть
 /// «альбом»/«артиста» через getAlbum/getArtist.
+#[allow(clippy::too_many_arguments)]
 pub fn track_json(
     video_id: &str,
     title: &str,
@@ -1123,6 +1115,7 @@ fn db_track_json(
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TrackMeta {
     pub video_id: String,
     pub title: String,
@@ -1138,7 +1131,17 @@ pub struct TrackMeta {
 
 /// Метаданные из теневой БД (общие для всех профилей).
 pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
-    let row: Option<(String, String, String, i64, String, i64, Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(
+    let row: Option<(
+        String,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+    )> = sqlx::query_as(
         "SELECT title, artist, album, duration_ms, thumbnail, created_at, year, genre, track
          FROM ytm_tracks WHERE video_id = ?",
     )
@@ -1147,17 +1150,19 @@ pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
     .await
     .ok()?;
     row.map(
-        |(title, artist, album, duration_ms, thumbnail, created_at, year, genre, track)| TrackMeta {
-            video_id: video_id.to_string(),
-            title,
-            artist,
-            album,
-            duration_ms,
-            thumbnail,
-            created_at,
-            year,
-            genre,
-            track,
+        |(title, artist, album, duration_ms, thumbnail, created_at, year, genre, track)| {
+            TrackMeta {
+                video_id: video_id.to_string(),
+                title,
+                artist,
+                album,
+                duration_ms,
+                thumbnail,
+                created_at,
+                year,
+                genre,
+                track,
+            }
         },
     )
 }
@@ -1395,6 +1400,7 @@ fn normalize_key(value: &str) -> String {
 
 /// Артисты каталога YouTube Music (строки `ytm_artists`) плюс виртуальный
 /// корень «YouTube Music», под которым лежат все альбомы.
+#[allow(dead_code)]
 pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
     let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
         "SELECT artist_id, browse_id, name, thumbnail, description, created_at
@@ -1435,6 +1441,7 @@ pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
 
 /// Виртуальный артист YouTube Music.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct YtmArtist {
     pub artist_id: String,
     pub browse_id: String,
@@ -1530,7 +1537,7 @@ pub async fn album_tracks(
 /// Returns album tracks as proper structs for internal use (providers, etc.).
 pub async fn album_tracks_struct(
     db: &SqlitePool,
-    user_id: &str,
+    _user_id: &str,
     artist: &str,
     album: &str,
 ) -> Result<Vec<Song>> {
@@ -3742,7 +3749,10 @@ mod tests {
             canonical_id("yt:9bZkp7q19f0").as_deref(),
             Some("ytm-9bZkp7q19f0")
         );
-        assert_eq!(canonical_id("yt:album-abc").as_deref(), Some("ytm-album-abc"));
+        assert_eq!(
+            canonical_id("yt:album-abc").as_deref(),
+            Some("ytm-album-abc")
+        );
         assert_eq!(canonical_id("local-key"), None);
     }
 

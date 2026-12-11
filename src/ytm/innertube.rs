@@ -1,6 +1,8 @@
 //! Minimal YouTube Music InnerTube client (the JSON API used by
 //! music.youtube.com): search, liked songs and the signed-in account.
 
+#![allow(dead_code)]
+
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -615,7 +617,7 @@ fn parse_radio_item(item: &Value) -> Option<Song> {
         album_id.clear();
         year = None;
         duration_secs = 0;
-        if parts.len() >= 1 {
+        if !parts.is_empty() {
             artists.push(parts[0].to_string());
         }
         if parts.len() >= 2 && !is_view_count(parts[1]) {

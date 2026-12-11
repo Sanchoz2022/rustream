@@ -1,20 +1,20 @@
 //! Unified error handling for the server.
 
 use axum::{
-    body::Body,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fmt;
 use thiserror::Error;
 use tracing::error;
 
-use crate::subsonic::{VERSION, SERVER_NAME, SERVER_VERSION};
+use crate::subsonic::{SERVER_NAME, SERVER_VERSION, VERSION};
 
 /// Application error type that can be converted to Subsonic-compatible responses.
 #[derive(Debug, Error)]
+#[allow(dead_code)]
 pub enum AppError {
     #[error("Not found: {0}")]
     NotFound(String),
@@ -68,12 +68,14 @@ impl IntoResponse for AppError {
 }
 
 /// Helper to convert any error to AppError.
+#[allow(dead_code)]
 pub fn into_app_error<E: fmt::Display + fmt::Debug + Send + Sync + 'static>(err: E) -> AppError {
     error!("Internal error: {}", err);
     AppError::Internal(err.to_string())
 }
 
 /// Result type using AppError.
+#[allow(dead_code)]
 pub type AppResult<T> = Result<T, AppError>;
 
 /// Layer to catch panics and convert them to error responses.
@@ -81,20 +83,17 @@ pub type AppResult<T> = Result<T, AppError>;
 pub mod catch_panic {
     use axum::{
         body::Body,
-        http::{Request, Response, StatusCode},
+        http::{Request, Response},
         middleware::Next,
         response::IntoResponse,
     };
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use tracing::error;
 
     use super::AppError;
 
     /// Middleware that catches panics in the request handler.
-    pub async fn catch_panic_middleware(
-        request: Request<Body>,
-        next: Next,
-    ) -> Response<Body> {
+    pub async fn catch_panic_middleware(request: Request<Body>, next: Next) -> Response<Body> {
         let result = catch_unwind(AssertUnwindSafe(|| next.run(request)));
         match result {
             Ok(response) => response.await,

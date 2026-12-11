@@ -36,6 +36,7 @@ pub struct YtmHistoryPayload {
     pub played_at: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn queue_scrobble(
     db: &SqlitePool,
     user_id: &str,
@@ -144,7 +145,7 @@ pub async fn process_user_outbox(
         "SELECT id, operation, payload FROM outbox
          WHERE user_id = ? AND status IN ('pending', 'failed')
          AND (next_retry_at IS NULL OR next_retry_at <= ?)
-         ORDER BY created_at ASC LIMIT 50"
+         ORDER BY created_at ASC LIMIT 50",
     )
     .bind(user_id)
     .bind(now)
@@ -180,10 +181,11 @@ pub async fn process_user_outbox(
                 processed += 1;
             }
             Err(e) => {
-                let attempts: i64 = sqlx::query_scalar("SELECT attempts + 1 FROM outbox WHERE id = ?")
-                    .bind(id)
-                    .fetch_one(db)
-                    .await?;
+                let attempts: i64 =
+                    sqlx::query_scalar("SELECT attempts + 1 FROM outbox WHERE id = ?")
+                        .bind(id)
+                        .fetch_one(db)
+                        .await?;
 
                 let next_retry = if attempts >= 5 {
                     // Max retries reached, mark as dead_letter (preserved for manual review)
@@ -194,7 +196,11 @@ pub async fn process_user_outbox(
                     Some(chrono::Utc::now().timestamp() + delay.as_secs() as i64)
                 };
 
-                let status = if attempts >= 5 { "dead_letter" } else { "pending" };
+                let status = if attempts >= 5 {
+                    "dead_letter"
+                } else {
+                    "pending"
+                };
                 sqlx::query(
                     "UPDATE outbox SET status = ?, attempts = ?, updated_at = ?, next_retry_at = ? WHERE id = ?"
                 )
@@ -207,12 +213,23 @@ pub async fn process_user_outbox(
                 .await?;
 
                 if attempts >= 5 {
-                    error!("Outbox item {} moved to dead_letter after {} attempts: {}", id, attempts, e);
+                    error!(
+                        "Outbox item {} moved to dead_letter after {} attempts: {}",
+                        id, attempts, e
+                    );
                 } else {
-                    warn!("Outbox item {} failed (attempt {}), retry in {:?}: {}", id, attempts, next_retry.map(|ts| {
-                        let delay = ts - chrono::Utc::now().timestamp();
-                        Duration::from_secs(delay.max(0) as u64)
-                    }).unwrap_or(Duration::from_secs(0)), e);
+                    warn!(
+                        "Outbox item {} failed (attempt {}), retry in {:?}: {}",
+                        id,
+                        attempts,
+                        next_retry
+                            .map(|ts| {
+                                let delay = ts - chrono::Utc::now().timestamp();
+                                Duration::from_secs(delay.max(0) as u64)
+                            })
+                            .unwrap_or(Duration::from_secs(0)),
+                        e
+                    );
                 }
             }
         }
@@ -234,13 +251,12 @@ async fn process_scrobble(
     drop(app);
 
     // Send to ListenBrainz if user has token
-    let lb_token: Option<String> = sqlx::query_scalar(
-        "SELECT listenbrainz_token FROM users WHERE user_id = ?"
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?
-    .flatten();
+    let lb_token: Option<String> =
+        sqlx::query_scalar("SELECT listenbrainz_token FROM users WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
 
     if let Some(token) = lb_token {
         let client = crate::lb::LbClient::new(&config.listenbrainz_url)?;
@@ -261,13 +277,12 @@ async fn process_scrobble(
     }
 
     // Send to Last.fm if user has session
-    let lfm_session: Option<String> = sqlx::query_scalar(
-        "SELECT lastfm_session_key FROM users WHERE user_id = ?"
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?
-    .flatten();
+    let lfm_session: Option<String> =
+        sqlx::query_scalar("SELECT lastfm_session_key FROM users WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
 
     if let Some(session) = lfm_session {
         let track_info = crate::scrobble::TrackInfo {
@@ -279,7 +294,8 @@ async fn process_scrobble(
         };
 
         if payload.submission {
-            crate::scrobble::scrobble_lastfm(&config, &session, &track_info, payload.played_at).await?;
+            crate::scrobble::scrobble_lastfm(&config, &session, &track_info, payload.played_at)
+                .await?;
         } else {
             // For now playing, we could add a separate function if needed
         }
@@ -357,7 +373,9 @@ async fn process_ytm_history(
         );
         return Ok(());
     };
-    sidecar.add_history_item(&cookies, &payload.video_id).await?;
+    sidecar
+        .add_history_item(&cookies, &payload.video_id)
+        .await?;
 
     Ok(())
 }

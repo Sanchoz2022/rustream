@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use anyhow::{anyhow, Result};
 use md5::{Digest, Md5};
 use serde::Deserialize;
@@ -161,8 +163,17 @@ pub async fn queue_submission(
     if result.rows_affected() > 0 {
         // Also queue in outbox for reliable delivery
         crate::outbox::queue_scrobble(
-            db, user_id, track_id, &info.artist, &info.title, &info.album, mbid.map(|s| s.to_string()), played_at, true
-        ).await?;
+            db,
+            user_id,
+            track_id,
+            &info.artist,
+            &info.title,
+            &info.album,
+            mbid.map(|s| s.to_string()),
+            played_at,
+            true,
+        )
+        .await?;
     }
     Ok(result.rows_affected() > 0)
 }
@@ -176,8 +187,17 @@ pub async fn queue_now_playing(
     played_at: i64,
 ) -> Result<()> {
     crate::outbox::queue_scrobble(
-        db, user_id, track_id, &info.artist, &info.title, &info.album, None, played_at, false
-    ).await
+        db,
+        user_id,
+        track_id,
+        &info.artist,
+        &info.title,
+        &info.album,
+        None,
+        played_at,
+        false,
+    )
+    .await
 }
 
 /// Queue a YT Music like/dislike to outbox
