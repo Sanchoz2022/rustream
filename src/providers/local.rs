@@ -320,7 +320,7 @@ impl Provider for LocalProvider {
         })
     }
 
-    async fn stream(&self, id: &str, range: Option<Range>) -> ProviderResult<Response> {
+    async fn stream(&self, id: &str, _user_id: &str, headers: &HeaderMap) -> ProviderResult<Response> {
         let local_id = self.strip_local_prefix(id)
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid local track ID: {}", id)))?;
 
@@ -334,10 +334,11 @@ impl Provider for LocalProvider {
 
         let track = track.ok_or_else(|| ProviderError::NotFound(format!("Track not found: {}", local_id)))?;
 
+        // Заголовки (в первую очередь Range) нужны для перемотки в Subsonic-клиентах.
         crate::streaming::serve_file(
             std::path::Path::new(&track.file_path),
             &track.content_type,
-            &HeaderMap::new(), // We'll handle range manually if needed
+            headers,
         )
         .await
         .map_err(|e| ProviderError::Internal(e.to_string()))

@@ -35,6 +35,9 @@ pub const ARTIST_ID: &str = "ytm";
 pub const ARTIST_NAME: &str = "YouTube Music";
 pub const ALBUM_PREFIX: &str = "ytm-album-";
 pub const ARTIST_PREFIX: &str = "ytm-artist-";
+/// Префикс, которым промежуточная сборка помечала те же id (`yt:<rest>`).
+/// Такой id принимается на входе и приводится к каноническому.
+pub const LEGACY_PREFIX: &str = "yt:";
 /// googlevideo throttles long un-ranged downloads to real-time speed, but
 /// serves small ranges at full speed, so everything is fetched in chunks.
 /// 1 МиБ — крупный кусок, который CDN отдаёт на полной скорости, и при этом
@@ -98,6 +101,17 @@ impl YtmState {
     pub fn sidecar(&self) -> Option<&Sidecar> {
         self.sidecar.as_ref()
     }
+}
+
+/// Канонический id каталога YouTube Music: `ytm` (виртуальный артист),
+/// `ytm-<videoId>`, `ytm-album-<hash>`, `ytm-artist-<hash>`. Id с префиксом
+/// `yt:` возвращаются к нему, всё остальное — `None`.
+pub fn canonical_id(id: &str) -> Option<String> {
+    if id == ARTIST_ID || id.starts_with(ID_PREFIX) {
+        return Some(id.to_string());
+    }
+    let rest = id.strip_prefix(LEGACY_PREFIX)?;
+    Some(format!("{}{}", ID_PREFIX, rest))
 }
 
 /// `ytm-<videoId>` -> `<videoId>`, only for well-formed ids. The id ends up in
@@ -1330,6 +1344,37 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
         });
     }
 
+    // Один и тот же альбом из YT Music приходит с разным регистром и лишними
+    // пробелами: в каталоге это выглядело как дубли.
+    let mut unique: HashMap<(String, String), usize> = HashMap::with_capacity(albums.len());
+    let mut deduped: Vec<YtmAlbum> = Vec::with_capacity(albums.len());
+    for album in albums {
+        let key = (normalize_key(&album.artist), normalize_key(&album.album));
+        match unique.get(&key) {
+            Some(&position) => {
+                let existing = &mut deduped[position];
+                if album.track_count > existing.track_count {
+                    existing.id = album.id;
+                    existing.browse_id = album.browse_id;
+                    existing.track_count = album.track_count;
+                    existing.duration_ms = album.duration_ms;
+                }
+                if existing.year.is_none() {
+                    existing.year = album.year;
+                }
+                if existing.genre.is_none() {
+                    existing.genre = album.genre;
+                }
+                existing.created_at = existing.created_at.min(album.created_at);
+            }
+            None => {
+                unique.insert(key, deduped.len());
+                deduped.push(album);
+            }
+        }
+    }
+    let mut albums = deduped;
+
     albums.sort_by(|a, b| {
         a.album
             .to_lowercase()
@@ -1337,6 +1382,15 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
             .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
     });
     Ok(albums)
+}
+
+/// Ключ сравнения альбомов: без регистра и повторных пробелов.
+fn normalize_key(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Артисты каталога YouTube Music (строки `ytm_artists`) плюс виртуальный
@@ -1367,7 +1421,7 @@ pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
     artists.insert(
         0,
         YtmArtist {
-            artist_id: artist_id_for(ARTIST_NAME),
+            artist_id: ARTIST_ID.to_string(),
             browse_id: String::new(),
             name: ARTIST_NAME.to_string(),
             thumbnail: String::new(),
@@ -1551,7 +1605,7 @@ pub async fn album_by_id(db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
     .flatten();
 
     if let Some(row) = row {
-        return Some(YtmAlbum {
+        let mut album = YtmAlbum {
             id: row.0,
             browse_id: row.1,
             album: row.2,
@@ -1562,7 +1616,28 @@ pub async fn album_by_id(db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
             track_count: row.7,
             duration_ms: row.8,
             created_at: row.9,
-        });
+        };
+        // Строка каталога могла остаться без счётчиков и года: добираем их из
+        // треков, иначе клиент видит `songCount: 0` и `year: null`.
+        if album.track_count == 0 || album.duration_ms == 0 || album.year.is_none() {
+            if let Some((count, duration_ms, year, genre)) =
+                track_stats(db, &album.artist, &album.album).await
+            {
+                if album.track_count == 0 {
+                    album.track_count = count;
+                }
+                if album.duration_ms == 0 {
+                    album.duration_ms = duration_ms;
+                }
+                if album.year.is_none() {
+                    album.year = year;
+                }
+                if album.genre.is_none() {
+                    album.genre = genre;
+                }
+            }
+        }
+        return Some(album);
     }
     // Альбом мог быть собран только из треков (без строки каталога).
     albums(db)
@@ -1570,6 +1645,29 @@ pub async fn album_by_id(db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
         .ok()?
         .into_iter()
         .find(|album| album.id == album_id)
+}
+
+/// Счётчики и год альбома по его трекам в теневой БД.
+async fn track_stats(
+    db: &SqlitePool,
+    artist: &str,
+    album: &str,
+) -> Option<(i64, i64, Option<i64>, Option<String>)> {
+    type Stats = (i64, i64, Option<i64>, Option<String>);
+    sqlx::query_as::<_, Stats>(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0), MAX(year), MAX(genre)
+         FROM ytm_tracks
+         WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))",
+    )
+    .bind(artist)
+    .bind(album)
+    .bind(album)
+    .bind(NO_ALBUM)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .filter(|(count, ..)| *count > 0)
 }
 
 /// Альбомы одного артиста каталога (для страницы артиста).
@@ -3627,5 +3725,88 @@ mod tests {
         }
         let pending = pending_reindex(&db, 10).await.unwrap();
         assert_eq!(pending, vec!["ytm-album-old"]);
+    }
+
+    #[test]
+    fn canonical_ids_accept_legacy_prefix() {
+        assert_eq!(canonical_id("ytm").as_deref(), Some("ytm"));
+        assert_eq!(
+            canonical_id("ytm-9bZkp7q19f0").as_deref(),
+            Some("ytm-9bZkp7q19f0")
+        );
+        assert_eq!(
+            canonical_id("ytm-album-abc").as_deref(),
+            Some("ytm-album-abc")
+        );
+        assert_eq!(
+            canonical_id("yt:9bZkp7q19f0").as_deref(),
+            Some("ytm-9bZkp7q19f0")
+        );
+        assert_eq!(canonical_id("yt:album-abc").as_deref(), Some("ytm-album-abc"));
+        assert_eq!(canonical_id("local-key"), None);
+    }
+
+    #[tokio::test]
+    async fn album_by_id_fills_counts_and_year_from_tracks() {
+        let db = crate::db::test_pool().await;
+        remember(
+            &db,
+            &[Song {
+                video_id: "9bZkp7q19f0".into(),
+                title: "Gangnam Style".into(),
+                artist: "PSY".into(),
+                album: "Psy 6".into(),
+                duration_secs: 253,
+                thumbnail: String::new(),
+                artist_id: String::new(),
+                album_id: String::new(),
+                year: Some(2012),
+                track: None,
+                genre: None,
+                created_at: 0,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let id = album_id_for("PSY", "Psy 6");
+        // Так выглядела строка каталога после старого синка: без счётчиков.
+        sqlx::query(
+            "UPDATE ytm_albums SET track_count = 0, duration_ms = 0, year = NULL WHERE album_id = ?",
+        )
+        .bind(&id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let album = album_by_id(&db, &id).await.unwrap();
+        assert_eq!(album.track_count, 1);
+        assert_eq!(album.duration_ms, 253_000);
+        assert_eq!(album.year, Some(2012));
+    }
+
+    #[tokio::test]
+    async fn albums_are_deduplicated_by_normalized_title() {
+        let db = crate::db::test_pool().await;
+        for (id, title, artist, tracks) in [
+            ("ytm-album-a", "Psy 6", "PSY", 1),
+            ("ytm-album-b", "psy  6 ", "psy", 9),
+        ] {
+            sqlx::query(
+                "INSERT INTO ytm_albums (album_id, title, artist, track_count, created_at, synced_at)
+                 VALUES (?, ?, ?, ?, 1, 1)",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(artist)
+            .bind(tracks)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        let albums = albums(&db).await.unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].track_count, 9);
     }
 }

@@ -28,25 +28,18 @@ impl Hub {
         &self.yt
     }
 
-    /// Normalize legacy ID to new provider prefix format.
-    /// Legacy YT: ytm-<video_id> -> yt:<video_id>
-    ///            ytm-album-<hash> -> yt:album-<hash>
-    ///            ytm-artist-<hash> -> yt:artist-<hash>
-    /// Legacy local: bare ID -> l:<id> (assumed local if not YT)
+    /// Приводит id к каноническому виду. Канонический формат — `ytm-…`
+    /// (`ytm`, `ytm-<video>`, `ytm-album-<hash>`, `ytm-artist-<hash>`);
+    /// `yt:`-id, которые писали промежуточные сборки, возвращаются к нему.
+    /// Голый локальный id получает префикс `l:`.
     fn normalize_legacy_id(id: &str) -> String {
-        if id.starts_with("ytm-") {
-            // Old format: ytm-<video_id> or ytm-album-<hash> or ytm-artist-<hash>
-            if let Some(rest) = id.strip_prefix("ytm-album-") {
-                format!("yt:album-{}", rest)
-            } else if let Some(rest) = id.strip_prefix("ytm-artist-") {
-                format!("yt:artist-{}", rest)
-            } else if let Some(rest) = id.strip_prefix("ytm-") {
-                format!("yt:{}", rest)
-            } else {
-                id.to_string()
-            }
-        } else if id.starts_with(LOCAL_PREFIX) || id.starts_with(YT_PREFIX) {
-            // Already has new prefix
+        if id == crate::ytm::ARTIST_ID || id.starts_with(crate::ytm::ID_PREFIX) {
+            // Уже канонический id YouTube Music
+            id.to_string()
+        } else if let Some(rest) = id.strip_prefix(YT_PREFIX) {
+            // yt:<video> -> ytm-<video>, yt:album-<hash> -> ytm-album-<hash>
+            format!("{}{}", crate::ytm::ID_PREFIX, rest)
+        } else if id.starts_with(LOCAL_PREFIX) {
             id.to_string()
         } else {
             // Bare ID - assume local (matches old behavior where IDs were just DB keys)
@@ -54,16 +47,17 @@ impl Hub {
         }
     }
 
-    /// Determine which provider handles the given ID (handles legacy IDs)
-    fn provider_for_id(&self, id: &str) -> Option<&dyn Provider> {
+    /// Провайдер, которому принадлежит id, вместе с канонической формой id.
+    /// Провайдер получает именно её: голый локальный ключ превращается в `l:…`,
+    /// `yt:`-id — в `ytm-…`.
+    fn route(&self, id: &str) -> (&dyn Provider, String) {
         let normalized = Self::normalize_legacy_id(id);
-        if normalized.starts_with(LOCAL_PREFIX) {
-            Some(self.local.as_ref())
-        } else if normalized.starts_with(YT_PREFIX) {
-            Some(self.yt.as_ref())
+        let provider: &dyn Provider = if normalized.starts_with(LOCAL_PREFIX) {
+            self.local.as_ref()
         } else {
-            None
-        }
+            self.yt.as_ref()
+        };
+        (provider, normalized)
     }
 
     /// Search across all providers in parallel and merge results
@@ -115,39 +109,38 @@ impl Hub {
     }
 
     pub async fn album(&self, id: &str) -> ProviderResult<Album> {
-        let provider = self.provider_for_id(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", id)))?;
-        provider.album(id).await
+        let (provider, id) = self.route(id);
+        provider.album(&id).await
     }
 
     pub async fn artist(&self, id: &str) -> ProviderResult<Artist> {
-        let provider = self.provider_for_id(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", id)))?;
-        provider.artist(id).await
+        let (provider, id) = self.route(id);
+        provider.artist(&id).await
     }
 
     pub async fn track(&self, id: &str) -> ProviderResult<Track> {
-        let provider = self.provider_for_id(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", id)))?;
-        provider.track(id).await
+        let (provider, id) = self.route(id);
+        provider.track(&id).await
     }
 
-    pub async fn stream(&self, id: &str, range: Option<Range>) -> ProviderResult<Response> {
-        let provider = self.provider_for_id(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", id)))?;
-        provider.stream(id, range).await
+    pub async fn stream(
+        &self,
+        id: &str,
+        user_id: &str,
+        headers: &HeaderMap,
+    ) -> ProviderResult<Response> {
+        let (provider, id) = self.route(id);
+        provider.stream(&id, user_id, headers).await
     }
 
     pub async fn like(&self, id: &str, user_id: &str, on: bool) -> ProviderResult<()> {
-        let provider = self.provider_for_id(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", id)))?;
-        provider.like(id, user_id, on).await
+        let (provider, id) = self.route(id);
+        provider.like(&id, user_id, on).await
     }
 
     pub async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()> {
-        let provider = self.provider_for_id(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", id)))?;
-        provider.report_play(id, user_id, played_at).await
+        let (provider, id) = self.route(id);
+        provider.report_play(&id, user_id, played_at).await
     }
 
     pub async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>> {
@@ -166,9 +159,8 @@ impl Hub {
     }
 
     pub async fn similar_songs(&self, seed_id: &str, count: usize) -> ProviderResult<Vec<Track>> {
-        let provider = self.provider_for_id(seed_id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Unknown ID prefix: {}", seed_id)))?;
-        provider.similar_songs(seed_id, count).await
+        let (provider, seed_id) = self.route(seed_id);
+        provider.similar_songs(&seed_id, count).await
     }
 
     pub async fn random_songs(&self, count: usize, user_id: &str) -> ProviderResult<Vec<Track>> {
@@ -251,5 +243,107 @@ impl Hub {
 
         merged.truncate(size);
         Ok(merged)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_ids_stay_in_canonical_form() {
+        assert_eq!(Hub::normalize_legacy_id("ytm"), "ytm");
+        assert_eq!(Hub::normalize_legacy_id("ytm-album-abc"), "ytm-album-abc");
+        assert_eq!(Hub::normalize_legacy_id("ytm-artist-abc"), "ytm-artist-abc");
+        assert_eq!(Hub::normalize_legacy_id("yt:abc"), "ytm-abc");
+        assert_eq!(Hub::normalize_legacy_id("yt:album-abc"), "ytm-album-abc");
+        assert_eq!(Hub::normalize_legacy_id("abc"), "l:abc");
+        assert_eq!(Hub::normalize_legacy_id("l:abc"), "l:abc");
+    }
+
+    #[tokio::test]
+    async fn legacy_ytm_ids_open_through_the_hub() {
+        let db = crate::db::test_pool().await;
+        let album_id = crate::ytm::album_id_for("PSY", "Psy 6");
+        sqlx::query(
+            "INSERT INTO ytm_tracks
+                 (video_id, title, artist, album, duration_ms, year, created_at, last_used_at)
+             VALUES ('9bZkp7q19f0', 'Gangnam Style', 'PSY', 'Psy 6', 253000, 2012, 1, 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO ytm_albums (album_id, title, artist, created_at, synced_at)
+             VALUES (?, 'Psy 6', 'PSY', 1, 1)",
+        )
+        .bind(&album_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
+        let hub = Hub::new(db.clone(), ytm, Config::default());
+
+        // «YouTube Music» (id `ytm`) из getArtists снова открывается каталогом.
+        let artist = hub.artist("ytm").await.expect("виртуальный артист");
+        assert_eq!(artist.id, "ytm");
+        assert_eq!(artist.album_count, 1);
+        assert_eq!(artist.albums[0].id, album_id);
+        assert_eq!(artist.albums[0].track_count, 1);
+
+        // Канонический `ytm-album-…` и промежуточный `yt:album-…` — один альбом.
+        let legacy = format!("yt:album-{}", album_id.trim_start_matches(crate::ytm::ALBUM_PREFIX));
+        assert_eq!(hub.album(&album_id).await.unwrap().id, album_id);
+        assert_eq!(hub.album(&legacy).await.unwrap().id, album_id);
+    }
+
+    /// Subsonic-клиенты перематывают через Range: заголовки должны дойти
+    /// до провайдера, а не потеряться в Hub.
+    #[tokio::test]
+    async fn stream_passes_range_headers_to_the_provider() {
+        use axum::http::{header, HeaderMap, StatusCode};
+
+        let db = crate::db::test_pool().await;
+        let dir = std::env::temp_dir().join(format!("rustream-hub-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("track.mp3");
+        std::fs::write(&path, vec![7u8; 64 * 1024]).unwrap();
+
+        sqlx::query(
+            "INSERT INTO artists (artist_id, name, created_at) VALUES ('ar1', 'Artist', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO albums (album_id, artist_id, title, created_at) VALUES ('a1', 'ar1', 'Album', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tracks
+                 (track_id, album_id, artist_id, title, duration_ms, file_path, file_size, content_type, created_at)
+             VALUES ('t1', 'a1', 'ar1', 'Track', 1000, ?, 65536, 'audio/mpeg', 1)",
+        )
+        .bind(path.to_string_lossy().to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
+        let hub = Hub::new(db.clone(), ytm, Config::default());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=0-1023".parse().unwrap());
+        let response = hub.stream("t1", "alice", &headers).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 1024);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

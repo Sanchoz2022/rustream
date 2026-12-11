@@ -23,7 +23,6 @@ use tokio::sync::RwLock;
 
 use crate::auth::{self, AuthUser};
 use crate::AppState;
-use crate::providers;
 
 pub const VERSION: &str = "1.16.1";
 pub const SERVER_NAME: &str = "rustream";
@@ -742,6 +741,8 @@ async fn get_artist_info(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+    // Принимаем и старый `ytm-…`, и промежуточный `yt:…`.
+    let id = crate::ytm::canonical_id(&id).unwrap_or(id);
 
     // Виртуальные артисты YouTube Music: описание и аватар из sidecar.
     if id == crate::ytm::ARTIST_ID || id.starts_with(crate::ytm::ARTIST_PREFIX) {
@@ -1145,6 +1146,8 @@ async fn get_music_directory(
         return fail(10, "Required parameter id is missing");
     };
     let db = pool(&state).await;
+    // Принимаем и `ytm-…`, и промежуточный `yt:…`.
+    let id = crate::ytm::canonical_id(&id).unwrap_or(id);
 
     // Виртуальный каталог YouTube Music: артист -> альбомы, альбом -> треки.
     if id == crate::ytm::ARTIST_ID {
@@ -1187,23 +1190,29 @@ async fn get_music_directory(
     // Страница артиста YouTube Music: его альбомы как обычные каталоги.
     if id.starts_with(crate::ytm::ARTIST_PREFIX) {
         let ytm = state.read().await.ytm.clone();
-        let Some(artist) = crate::ytm::sync_artist(&ytm, &db, &id).await else {
-            return fail(70, "Directory not found");
-        };
         let albums = crate::ytm::albums_by_artist(&db, &id)
             .await
             .unwrap_or_default();
+        // Без сети артист всё равно открывается по данным теневой БД.
+        let name = match crate::ytm::sync_artist(&ytm, &db, &id).await {
+            Some(artist) => artist.name,
+            None if !albums.is_empty() => albums
+                .first()
+                .map(|album| album.artist.clone())
+                .unwrap_or_else(|| crate::ytm::ARTIST_NAME.to_string()),
+            None => return fail(70, "Directory not found"),
+        };
         let children: Vec<Value> = albums
             .iter()
             .map(|album| {
                 json!({
                     "id": album.id,
-                    "parent": artist.artist_id,
+                    "parent": id,
                     "isDir": true,
                     "title": album.album,
                     "album": album.album,
                     "artist": album.artist,
-                    "artistId": artist.artist_id,
+                    "artistId": id,
                     "track": null,
                     "year": album.year,
                     "duration": album.duration_ms / 1000,
@@ -1215,9 +1224,9 @@ async fn get_music_directory(
             .collect();
         return ok(json!({
             "directory": {
-                "id": artist.artist_id,
+                "id": id,
                 "parent": crate::ytm::ARTIST_ID,
-                "name": artist.name,
+                "name": name,
                 "child": children
             }
         }));
@@ -1225,8 +1234,13 @@ async fn get_music_directory(
 
     if id.starts_with(crate::ytm::ALBUM_PREFIX) {
         let ytm = state.read().await.ytm.clone();
-        let Some(album) = crate::ytm::sync_album(&ytm, &db, &id).await else {
-            return fail(70, "Directory not found");
+        // Сначала пробуем обновить из YT Music, затем читаем теневую БД.
+        let album = match crate::ytm::sync_album(&ytm, &db, &id).await {
+            Some(album) => album,
+            None => match crate::ytm::album_by_id(&db, &id).await {
+                Some(album) => album,
+                None => return fail(70, "Directory not found"),
+            },
         };
         let tracks = crate::ytm::album_tracks(&db, &user.user_id, &album.artist, &album.album)
             .await
@@ -2144,8 +2158,7 @@ async fn stream(
         s.hub.clone()
     };
 
-    let range = providers::Range::from_header(&headers);
-    let response = hub.stream(&id, range).await;
+    let response = hub.stream(&id, &user.user_id, &headers).await;
 
     match response {
         Ok(resp) => resp,

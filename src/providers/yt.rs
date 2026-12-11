@@ -38,27 +38,21 @@ impl YtProvider {
     }
 
     fn make_track_id(&self, video_id: &str) -> String {
-        format!("{}{}", YT_PREFIX, video_id)
+        format!("{}{}", ytm::ID_PREFIX, video_id)
     }
 
     fn make_album_id(&self, artist: &str, album: &str) -> String {
-        format!("{}{}", YT_PREFIX, ytm::album_id_for(artist, album))
+        ytm::album_id_for(artist, album)
     }
 
     fn make_artist_id(&self, artist: &str) -> String {
-        format!("{}{}", YT_PREFIX, ytm::artist_id_for(artist))
+        ytm::artist_id_for(artist)
     }
 
-    fn strip_yt_prefix(&self, id: &str) -> Option<String> {
-        // Handle new format: yt:<rest>
-        if let Some(rest) = id.strip_prefix(YT_PREFIX) {
-            return Some(rest.to_string());
-        }
-        // Handle legacy format: ytm-<video_id> or ytm-album-<hash> or ytm-artist-<hash>
-        if let Some(rest) = id.strip_prefix("ytm-") {
-            return Some(rest.to_string());
-        }
-        None
+    /// Виртуальный каталог YouTube Music целиком: так его открывают клиенты,
+    /// которые пришли из `getArtists`.
+    fn is_catalog_root(&self, id: &str) -> bool {
+        id == ytm::ARTIST_ID || id == ytm::artist_id_for(YTM_ARTIST_NAME)
     }
 
     async fn execute_with_circuit<T, F, Fut>(&self, f: F) -> ProviderResult<T>
@@ -124,10 +118,9 @@ impl YtProvider {
             id: self.make_album_id(&album.artist, &album.album),
             name: album.album.clone(),
             artist: album.artist.clone(),
-            artist_id: if album.artist_id.is_empty() {
-                self.make_artist_id(YTM_ARTIST_NAME)
-            } else {
-                self.make_artist_id(&album.artist_id)
+            artist_id: match ytm::canonical_id(&album.artist_id) {
+                Some(id) if id.starts_with(ytm::ARTIST_PREFIX) => id,
+                _ => self.make_artist_id(&album.artist),
             },
             track_count: album.track_count,
             duration_secs: album.duration_ms / 1000,
@@ -191,14 +184,21 @@ impl Provider for YtProvider {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
 
-        let album_id = self.strip_yt_prefix(id)
+        let album_id = ytm::canonical_id(id)
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT album ID: {}", id)))?;
 
-        let ytm_album = self.execute_with_circuit(|| async {
-            ytm::sync_album(&self.ytm, &self.db, &album_id)
-                .await
-                .ok_or_else(|| ProviderError::NotFound("Album not found".into()))
+        // Обновляем альбом из YT Music, но без сети и побочного сервиса
+        // открываем то, что уже лежит в теневой БД.
+        let refreshed = self.execute_with_circuit(|| async {
+            Ok::<bool, ProviderError>(
+                ytm::sync_album(&self.ytm, &self.db, &album_id).await.is_some(),
+            )
         }).await?;
+        debug!("YT album {} refreshed: {}", album_id, refreshed);
+
+        let ytm_album = ytm::album_by_id(&self.db, &album_id)
+            .await
+            .ok_or_else(|| ProviderError::NotFound("Album not found".into()))?;
 
         let tracks = ytm::album_tracks_struct(&self.db, "", &ytm_album.artist, &ytm_album.album)
             .await
@@ -229,22 +229,62 @@ impl Provider for YtProvider {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
 
-        let artist_id = self.strip_yt_prefix(id)
+        let artist_id = ytm::canonical_id(id)
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT artist ID: {}", id)))?;
 
-        let ytm_artist = self.execute_with_circuit(|| async {
-            ytm::sync_artist(&self.ytm, &self.db, &artist_id)
+        // «YouTube Music» — виртуальный артист: весь каталог из теневой БД.
+        if self.is_catalog_root(&artist_id) {
+            let albums = ytm::albums(&self.db)
                 .await
-                .ok_or_else(|| ProviderError::NotFound("Artist not found".into()))
+                .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+            let album_count = albums.len() as i64;
+            return Ok(Artist {
+                id: ytm::ARTIST_ID.to_string(),
+                name: YTM_ARTIST_NAME.to_string(),
+                album_count,
+                cover_art: ytm::ARTIST_ID.to_string(),
+                artist_image_url: None,
+                albums: albums.iter().map(|a| self.ytm_album_to_album(a)).collect(),
+            });
+        }
+
+        // Обновляем артиста из YT Music; без сети отдаём то, что уже
+        // накопилось в теневой БД.
+        let refreshed = self.execute_with_circuit(|| async {
+            Ok::<bool, ProviderError>(
+                ytm::sync_artist(&self.ytm, &self.db, &artist_id).await.is_some(),
+            )
         }).await?;
+        debug!("YT artist {} refreshed: {}", artist_id, refreshed);
 
         let albums = ytm::albums_by_artist(&self.db, &artist_id)
             .await
             .map_err(|e| ProviderError::Upstream(e.to_string()))?;
 
+        let ytm_artist = match ytm::artist_by_id(&self.db, &artist_id).await {
+            Some(artist) => artist,
+            None if albums.is_empty() => {
+                return Err(ProviderError::NotFound("Artist not found".into()));
+            }
+            None => {
+                let name = albums
+                    .first()
+                    .map(|a| a.artist.clone())
+                    .unwrap_or_default();
+                YtmArtist {
+                    artist_id: artist_id.clone(),
+                    browse_id: String::new(),
+                    name,
+                    thumbnail: String::new(),
+                    description: String::new(),
+                    created_at: 0,
+                }
+            }
+        };
+
         let mut artist = self.ytm_artist_to_artist(&ytm_artist);
         artist.album_count = albums.len() as i64;
-        artist.albums = albums.into_iter().map(|a| self.ytm_album_to_album(&a)).collect();
+        artist.albums = albums.iter().map(|a| self.ytm_album_to_album(a)).collect();
 
         Ok(artist)
     }
@@ -254,26 +294,25 @@ impl Provider for YtProvider {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
 
-        let video_id = self.strip_yt_prefix(id)
+        let video_id = ytm::canonical_id(id)
+            .and_then(|canonical| ytm::video_id(&canonical).map(str::to_string))
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
 
         let meta = self.ensure_meta(&video_id, "").await?;
         Ok(self.track_meta_to_track(&meta, false))
     }
 
-    async fn stream(&self, id: &str, _range: Option<Range>) -> ProviderResult<Response> {
+    async fn stream(&self, id: &str, user_id: &str, headers: &HeaderMap) -> ProviderResult<Response> {
         if !self.config.ytm_enabled {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
 
-        let video_id = self.strip_yt_prefix(id)
+        let video_id = ytm::canonical_id(id)
+            .and_then(|canonical| ytm::video_id(&canonical).map(str::to_string))
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
 
-        // Use a default user_id for streaming; in practice this should come from the request
-        let user_id = "default";
-
         self.execute_with_circuit(|| async {
-            ytm::serve_stream(&self.ytm, &self.db, &self.config, user_id, &video_id, &HeaderMap::new())
+            ytm::serve_stream(&self.ytm, &self.db, &self.config, user_id, &video_id, headers)
                 .await
                 .map_err(|e| ProviderError::Upstream(e.to_string()))
         }).await
@@ -284,11 +323,12 @@ impl Provider for YtProvider {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
 
-        let video_id = self.strip_yt_prefix(id)
+        let video_id = ytm::canonical_id(id)
+            .and_then(|canonical| ytm::video_id(&canonical).map(str::to_string))
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
 
         // Ensure metadata exists
-        let meta = self.ensure_meta(&video_id, user_id).await?;
+        let _meta = self.ensure_meta(&video_id, user_id).await?;
 
         // Record in local stars table
         let track_id = self.make_track_id(&video_id);
@@ -304,12 +344,16 @@ impl Provider for YtProvider {
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?;
         } else {
-            sqlx::query("DELETE FROM stars WHERE user_id = ? AND item_id = ? AND item_type = 'track'")
-                .bind(user_id)
-                .bind(&track_id)
-                .execute(&self.db)
-                .await
-                .map_err(|e| ProviderError::Internal(e.to_string()))?;
+            // Снимаем и старую запись `yt:<video>` от промежуточной сборки.
+            sqlx::query(
+                "DELETE FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id IN (?, ?)",
+            )
+            .bind(user_id)
+            .bind(&track_id)
+            .bind(format!("{}{}", ytm::LEGACY_PREFIX, video_id))
+            .execute(&self.db)
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?;
         }
 
         // Queue YT Music like/dislike via outbox
@@ -324,7 +368,8 @@ impl Provider for YtProvider {
             return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
         }
 
-        let video_id = self.strip_yt_prefix(id)
+        let video_id = ytm::canonical_id(id)
+            .and_then(|canonical| ytm::video_id(&canonical).map(str::to_string))
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
 
         // Ensure metadata exists
@@ -387,7 +432,8 @@ impl Provider for YtProvider {
             return Ok(vec![]);
         }
 
-        let video_id = self.strip_yt_prefix(seed_id)
+        let video_id = ytm::canonical_id(seed_id)
+            .and_then(|canonical| ytm::video_id(&canonical).map(str::to_string))
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", seed_id)))?;
 
         // Get radio/next tracks from YT Music (fallback to search for now)
@@ -465,20 +511,21 @@ impl Provider for YtProvider {
         }
 
         let starred_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id LIKE ?"
+            "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track'
+             AND (item_id LIKE 'ytm-%' OR item_id LIKE 'yt:%')"
         )
         .bind(user_id)
-        .bind(format!("{}%", YT_PREFIX))
         .fetch_all(&self.db)
         .await
         .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         let mut tracks = Vec::new();
         for id in starred_ids {
-            if let Some(video_id) = id.strip_prefix(YT_PREFIX) {
-                if let Ok(meta) = self.ensure_meta(video_id, user_id).await {
-                    tracks.push(self.track_meta_to_track(&meta, true));
-                }
+            // Канонический id — `ytm-<video>`; `yt:<video>` писали промежуточные сборки.
+            let Some(canonical) = ytm::canonical_id(&id) else { continue };
+            let Some(video_id) = ytm::video_id(&canonical) else { continue };
+            if let Ok(meta) = self.ensure_meta(video_id, user_id).await {
+                tracks.push(self.track_meta_to_track(&meta, true));
             }
         }
 

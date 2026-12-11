@@ -121,7 +121,7 @@ pub trait Provider: Send + Sync {
     async fn album(&self, id: &str) -> ProviderResult<Album>;
     async fn artist(&self, id: &str) -> ProviderResult<Artist>;
     async fn track(&self, id: &str) -> ProviderResult<Track>;
-    async fn stream(&self, id: &str, range: Option<Range>) -> ProviderResult<Response>;
+    async fn stream(&self, id: &str, user_id: &str, headers: &HeaderMap) -> ProviderResult<Response>;
     async fn like(&self, id: &str, user_id: &str, on: bool) -> ProviderResult<()>;
     async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()>;
     async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>>;
@@ -129,33 +129,6 @@ pub trait Provider: Send + Sync {
     async fn random_songs(&self, count: usize, user_id: &str) -> ProviderResult<Vec<Track>>;
     async fn starred(&self, user_id: &str) -> ProviderResult<SearchResult>;
     async fn album_list(&self, list_type: &str, size: usize, offset: usize) -> ProviderResult<Vec<Album>>;
-}
-
-#[derive(Debug, Clone)]
-pub struct Range {
-    pub start: u64,
-    pub end: Option<u64>,
-}
-
-impl Range {
-    pub fn from_header(headers: &HeaderMap) -> Option<Self> {
-        let range_header = headers.get("range")?.to_str().ok()?;
-        if !range_header.starts_with("bytes=") {
-            return None;
-        }
-        let range = &range_header[6..];
-        let parts: Vec<&str> = range.split('-').collect();
-        if parts.len() != 2 {
-            return None;
-        }
-        let start = parts[0].parse().ok()?;
-        let end = if parts[1].is_empty() {
-            None
-        } else {
-            parts[1].parse().ok()
-        };
-        Some(Self { start, end })
-    }
 }
 
 /// Circuit breaker state for external providers
