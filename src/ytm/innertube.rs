@@ -134,7 +134,36 @@ pub async fn liked(
     limit: usize,
 ) -> Result<Vec<Song>> {
     let data = call(client, "browse", cookies, json!({ "browseId": "VLLM" })).await?;
-    Ok(parse_songs(&data, limit))
+    let songs = parse_songs(&data, limit);
+    // Без действующей авторизации YouTube отдаёт 200 и заглушку «Войдите»
+    // вместо liked-списка. Пустой результат в этом случае — не «нет лайков»,
+    // а сломанные cookies: иначе сверка молча решает, что переносить нечего.
+    if songs.is_empty() && signed_out(&data) {
+        return Err(anyhow!(
+            "YouTube Music: профиль не авторизован — обновите cookies"
+        ));
+    }
+    Ok(songs)
+}
+
+/// Заглушка вместо страницы: `messageRenderer` с иконкой лайка и кнопкой
+/// входа. Структура та же и для английской, и для русской локали.
+fn signed_out(data: &Value) -> bool {
+    fn walk(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                if let Some(message) = map.get("messageRenderer") {
+                    if message.pointer("/icon/iconType").and_then(Value::as_str) == Some("LIKE") {
+                        return true;
+                    }
+                }
+                map.values().any(walk)
+            }
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    walk(data)
 }
 
 /// Метаданные одного трека через endpoint `player`. Это то же место, откуда
@@ -1302,6 +1331,32 @@ fn is_view_count(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_out_page_is_detected() {
+        // Так выглядит ответ VLLM без действующих cookies.
+        let data = json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": {
+            "content": { "sectionListRenderer": { "contents": [{ "itemSectionRenderer": { "contents": [{
+                "messageRenderer": {
+                    "text": { "runs": [{ "text": "Looking for what you’ve liked?" }] },
+                    "icon": { "iconType": "LIKE" }
+                }
+            }] } }] } }
+        } }] } } });
+        assert!(signed_out(&data));
+        assert!(parse_songs(&data, 10).is_empty());
+    }
+
+    #[test]
+    fn liked_list_is_not_signed_out() {
+        let data = json!({ "contents": { "musicPlaylistShelfRenderer": { "contents": [{ "musicResponsiveListItemRenderer": {
+            "playlistItemData": { "videoId": "abc" },
+            "flexColumns": [{ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                { "text": "Title", "navigationEndpoint": { "watchEndpoint": { "videoId": "abc" } } }
+            ] } } }]
+        } }] } } });
+        assert!(!signed_out(&data));
+    }
 
     fn run(text: &str, page: Option<&str>) -> Value {
         match page {

@@ -3539,7 +3539,7 @@ document.addEventListener('click', async (event) => {
       cache.meStats = null;
       if (state.ytmPage) await state.ytmPage.reload({ likes: true });
       if (location.hash.startsWith('#/favorites')) route();
-      const parts = [`в избранное: ${result.addedLocal || 0}`];
+      const parts = [`на YouTube: ${result.likedOnYouTube ?? 0}`, `в избранное: ${result.addedLocal || 0}`];
       if (result.removedLocal) parts.push(`убрано из избранного: ${result.removedLocal}`);
       parts.push(`в YouTube: ${result.addedYouTube || 0}`);
       if (result.removedYouTube) parts.push(`снято в YouTube: ${result.removedYouTube}`);
