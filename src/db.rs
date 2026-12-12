@@ -135,6 +135,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             user_id TEXT NOT NULL,
             video_id TEXT NOT NULL,
             confirmed_at INTEGER NOT NULL,
+            position INTEGER,
             PRIMARY KEY (user_id, video_id)
         );
 
@@ -375,6 +376,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ),
         ("ytm_artists", "enriched_at", "INTEGER NOT NULL DEFAULT 0"),
         ("ytm_artists", "meta_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("ytm_liked", "position", "INTEGER"),
     ] {
         if !column_exists(pool, table, column).await? {
             let sql = format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, definition);

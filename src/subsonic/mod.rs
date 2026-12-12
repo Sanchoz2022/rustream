@@ -3003,6 +3003,22 @@ async fn delete_playlist(
 // Stars / scrobble
 // ---------------------------------------------------------------------------
 
+async fn starred_track_ids(db: &sqlx::SqlitePool, user_id: &str) -> Vec<String> {
+    // Треки YouTube идут в порядке liked-плейлиста аккаунта, остальные —
+    // по времени добавления (новые выше).
+    sqlx::query_scalar(
+        "SELECT s.item_id FROM stars s
+         LEFT JOIN ytm_liked y ON y.user_id = s.user_id AND s.item_id = ? || y.video_id
+         WHERE s.user_id = ? AND s.item_type = 'track'
+         ORDER BY y.position IS NULL, y.position, s.created_at DESC, s.item_id",
+    )
+    .bind(crate::ytm::ID_PREFIX)
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+}
+
 async fn starred_ids(
     db: &sqlx::SqlitePool,
     user_id: &str,
@@ -3266,7 +3282,7 @@ async fn get_starred(
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
-    let song_ids = starred_ids(&db, &user.user_id, "track").await;
+    let song_ids = starred_track_ids(&db, &user.user_id).await;
     let album_ids = starred_ids(&db, &user.user_id, "album").await;
 
     let mut songs = Vec::new();

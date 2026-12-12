@@ -6,6 +6,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use std::collections::HashSet;
 
 use super::cookies::{self, Cookie};
 
@@ -20,6 +21,8 @@ const SONGS_FILTER: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 const ALBUMS_FILTER: &str = "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D";
 /// И для артистов.
 const ARTISTS_FILTER: &str = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D";
+/// Сколько страниц liked-плейлиста максимум листаем.
+const MAX_LIKED_PAGES: usize = 40;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
@@ -127,14 +130,14 @@ pub async fn search(
     Ok(parse_songs(&data, limit))
 }
 
-/// The "Liked music" auto playlist (first page).
+/// The "Liked music" auto playlist.
 pub async fn liked(
     client: &reqwest::Client,
     cookies: &[Cookie],
     limit: usize,
 ) -> Result<Vec<Song>> {
-    let data = call(client, "browse", cookies, json!({ "browseId": "VLLM" })).await?;
-    let songs = parse_songs(&data, limit);
+    let mut data = call(client, "browse", cookies, json!({ "browseId": "VLLM" })).await?;
+    let mut songs = parse_songs(&data, limit);
     // Без действующей авторизации YouTube отдаёт 200 и заглушку «Войдите»
     // вместо liked-списка. Пустой результат в этом случае — не «нет лайков»,
     // а сломанные cookies: иначе сверка молча решает, что переносить нечего.
@@ -143,7 +146,56 @@ pub async fn liked(
             "YouTube Music: профиль не авторизован — обновите cookies"
         ));
     }
+
+    // YouTube отдаёт по ~100 треков на страницу; без обхода продолжений в
+    // профиль попадала только первая сотня из liked-плейлиста.
+    let mut seen: HashSet<String> = songs.iter().map(|song| song.video_id.clone()).collect();
+    for _ in 0..MAX_LIKED_PAGES {
+        if songs.len() >= limit {
+            break;
+        }
+        let Some(token) = continuation_token(&data) else {
+            break;
+        };
+        data = call(client, "browse", cookies, json!({ "continuation": token })).await?;
+        let mut added = 0;
+        for song in parse_songs(&data, limit - songs.len()) {
+            if seen.insert(song.video_id.clone()) {
+                songs.push(song);
+                added += 1;
+                if songs.len() >= limit {
+                    break;
+                }
+            }
+        }
+        // Страница без новых треков означает конец списка или повтор.
+        if added == 0 {
+            break;
+        }
+    }
     Ok(songs)
+}
+
+/// Токен следующей страницы списка.
+fn continuation_token(data: &Value) -> Option<String> {
+    fn walk(value: &Value) -> Option<String> {
+        match value {
+            Value::Object(map) => {
+                if let Some(token) = value
+                    .pointer(
+                        "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+                    )
+                    .and_then(Value::as_str)
+                {
+                    return Some(token.to_string());
+                }
+                map.values().find_map(walk)
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(data)
 }
 
 /// Заглушка вместо страницы: `messageRenderer` с иконкой лайка и кнопкой
@@ -1331,6 +1383,21 @@ fn is_view_count(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_token_is_found() {
+        let data = json!({ "contents": { "musicPlaylistShelfRenderer": { "contents": [
+            { "musicResponsiveListItemRenderer": {} },
+            { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": {
+                "token": "next-page-token", "request": "SERVER"
+            } } } }
+        ] } } });
+        assert_eq!(
+            continuation_token(&data).as_deref(),
+            Some("next-page-token")
+        );
+        assert_eq!(continuation_token(&json!({ "contents": {} })), None);
+    }
 
     #[test]
     fn signed_out_page_is_detected() {

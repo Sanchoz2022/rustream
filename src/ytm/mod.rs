@@ -632,6 +632,12 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
 
     let now = chrono::Utc::now().timestamp();
     let plan = like_sync_plan(&remote_ids, &local, &seen);
+    // Порядок liked-плейлиста: избранное показывает треки в том же порядке.
+    let positions: HashMap<&str, i64> = remote
+        .iter()
+        .enumerate()
+        .map(|(index, song)| (song.video_id.as_str(), index as i64))
+        .collect();
 
     let mut added_local = 0;
     for video_id in &plan.add_local {
@@ -645,6 +651,19 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
         .execute(db)
         .await?;
         added_local += inserted.rows_affected();
+        // Трек только что пришёл из YouTube — позиция известна сразу, иначе
+        // до следующей сверки он оказался бы в конце избранного.
+        sqlx::query(
+            "INSERT INTO ytm_liked (user_id, video_id, confirmed_at, position) VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, video_id) DO UPDATE SET
+                confirmed_at = excluded.confirmed_at, position = excluded.position",
+        )
+        .bind(user_id)
+        .bind(video_id)
+        .bind(now)
+        .bind(positions.get(video_id.as_str()).copied())
+        .execute(db)
+        .await?;
     }
 
     let mut removed_local = 0;
@@ -661,12 +680,14 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
 
     for video_id in &plan.confirm {
         sqlx::query(
-            "INSERT INTO ytm_liked (user_id, video_id, confirmed_at) VALUES (?, ?, ?)
-             ON CONFLICT(user_id, video_id) DO UPDATE SET confirmed_at = excluded.confirmed_at",
+            "INSERT INTO ytm_liked (user_id, video_id, confirmed_at, position) VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, video_id) DO UPDATE SET
+                confirmed_at = excluded.confirmed_at, position = excluded.position",
         )
         .bind(user_id)
         .bind(video_id)
         .bind(now)
+        .bind(positions.get(video_id.as_str()).copied())
         .execute(db)
         .await?;
     }
