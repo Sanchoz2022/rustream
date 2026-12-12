@@ -139,6 +139,18 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             PRIMARY KEY (user_id, video_id)
         );
 
+        -- Явно снятые пользователем лайки YouTube. Сверка не имеет права
+        -- выводить «снятие» из отсутствия звезды: звезда пропадает и без
+        -- желания пользователя (чистка сканера, сбой записи), и тогда снятие
+        -- уезжало в сам аккаунт YouTube. Строка живёт, пока снятие не
+        -- доехало до аккаунта.
+        CREATE TABLE IF NOT EXISTS ytm_unlikes (
+            user_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, video_id)
+        );
+
         CREATE TABLE IF NOT EXISTS dislikes (
             user_id TEXT NOT NULL,
             item_id TEXT NOT NULL,

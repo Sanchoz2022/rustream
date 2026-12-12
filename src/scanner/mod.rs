@@ -607,18 +607,24 @@ async fn persist(state: Arc<RwLock<AppState>>, library: Library) -> Result<()> {
     sqlx::query("DELETE FROM playlist_tracks WHERE track_id NOT IN (SELECT track_id FROM tracks)")
         .execute(&mut *tx)
         .await?;
+    // Треки YouTube Music живут не в `tracks`, а в `ytm_tracks`: без явного
+    // исключения каждый проход сканера вычищал всё YouTube-избранное профиля,
+    // а сверка лайков принимала пропажу за снятие и снимала лайк в аккаунте.
     sqlx::query(
-        "DELETE FROM stars WHERE item_type = 'track' AND item_id NOT IN (SELECT track_id FROM tracks)",
+        "DELETE FROM stars WHERE item_type = 'track' AND item_id NOT LIKE 'ytm-%'
+         AND item_id NOT IN (SELECT track_id FROM tracks)",
     )
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "DELETE FROM stars WHERE item_type = 'album' AND item_id NOT IN (SELECT album_id FROM albums)",
+        "DELETE FROM stars WHERE item_type = 'album' AND item_id NOT LIKE 'ytm-%'
+         AND item_id NOT IN (SELECT album_id FROM albums)",
     )
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "DELETE FROM stars WHERE item_type = 'artist' AND item_id NOT IN (SELECT artist_id FROM artists)",
+        "DELETE FROM stars WHERE item_type = 'artist' AND item_id NOT LIKE 'ytm-%'
+         AND item_id NOT IN (SELECT artist_id FROM artists)",
     )
     .execute(&mut *tx)
     .await?;

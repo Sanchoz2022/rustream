@@ -3165,6 +3165,9 @@ async fn set_rating(
         .await
         .ok();
     }
+    // Оценка 0 — это явное снятие лайка: для YouTube-трека сверка отправит
+    // снятие в аккаунт, отсутствие звезды она снятием не считает.
+    let _ = crate::ytm::note_star_change(&db, &user.user_id, &id, rating > 0).await;
     ok(json!({}))
 }
 
@@ -3289,8 +3292,12 @@ async fn get_starred(
     for id in &song_ids {
         // Звёзды YouTube-треков: метаданные из теневой БД.
         if let Some(video_id) = crate::ytm::video_id(id) {
-            if let Some(meta) = crate::ytm::track_meta(&db, video_id).await {
-                songs.push(ytm_song_json(&meta, true));
+            match crate::ytm::track_meta(&db, video_id).await {
+                Some(meta) => songs.push(ytm_song_json(&meta, true)),
+                // Строки в теневой БД может не быть (переиндексация, чистка
+                // каталога). Трек всё равно показываем: иначе одно и то же
+                // избранное приходит в клиенты короче, чем оно есть.
+                None => songs.push(ytm_song_json(&crate::ytm::placeholder_meta(video_id), true)),
             }
             continue;
         }

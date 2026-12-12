@@ -629,9 +629,17 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
     .await?
     .into_iter()
     .collect();
+    let unlikes: HashSet<String> =
+        sqlx::query_as::<_, (String,)>("SELECT video_id FROM ytm_unlikes WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|(video_id,)| video_id)
+            .collect();
 
     let now = chrono::Utc::now().timestamp();
-    let plan = like_sync_plan(&remote_ids, &local, &seen);
+    let plan = like_sync_plan(&remote_ids, &local, &seen, &unlikes);
     // Порядок liked-плейлиста: избранное показывает треки в том же порядке.
     let positions: HashMap<&str, i64> = remote
         .iter()
@@ -698,6 +706,13 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
             .bind(video_id)
             .execute(db)
             .await?;
+        // Трека больше нет ни в избранном, ни на YouTube: отметка о снятии
+        // больше ничего не значит.
+        sqlx::query("DELETE FROM ytm_unlikes WHERE user_id = ? AND video_id = ?")
+            .bind(user_id)
+            .bind(video_id)
+            .execute(db)
+            .await?;
     }
 
     let mut added_youtube = 0;
@@ -721,7 +736,23 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
                 .execute(db)
                 .await?;
             }
-            Ok(()) => removed_youtube += 1,
+            Ok(()) => {
+                removed_youtube += 1;
+                // Снятие доехало до аккаунта — отметка больше не нужна.
+                sqlx::query("DELETE FROM ytm_unlikes WHERE user_id = ? AND video_id = ?")
+                    .bind(user_id)
+                    .bind(video_id)
+                    .execute(db)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO ytm_liked (user_id, video_id, confirmed_at) VALUES (?, ?, 0)
+                     ON CONFLICT (user_id, video_id) DO NOTHING",
+                )
+                .bind(user_id)
+                .bind(video_id)
+                .execute(db)
+                .await?;
+            }
             Err(error) => {
                 tracing::warn!(
                     "YouTube Music: не удалось {} лайк {video_id}: {error:#}",
@@ -1010,7 +1041,7 @@ pub(crate) struct LikeSyncPlan {
     pub remove_local: Vec<String>,
     /// Локальный лайк, которого YouTube ещё не видел.
     pub push_like: Vec<String>,
-    /// Локальный лайк снят, но YouTube всё ещё показывает трек в liked.
+    /// Явно снятый в профиле лайк, который YouTube всё ещё показывает в liked.
     pub push_unlike: Vec<String>,
     /// YouTube подтвердил лайк в этом проходе.
     pub confirm: Vec<String>,
@@ -1028,11 +1059,16 @@ pub(crate) struct LikeSyncPlan {
 /// отправлен, но YouTube ещё не подтвердил его; такой трек не пересылаем и не
 /// трогаем, пока он не появится в списке или не пропадёт.
 ///
-/// `local` — id -> `stars.created_at`, `seen` — id -> `confirmed_at`.
+/// `local` — id -> `stars.created_at`, `seen` — id -> `confirmed_at`,
+/// `unlikes` — id, снятые пользователем (`ytm_unlikes`). Снятие уходит в
+/// аккаунт только по ней: отсутствие звезды само по себе ничего не значит —
+/// звезда пропадает и без желания пользователя, и тогда снятие уезжало в
+/// аккаунт YouTube вместе со всем избранным.
 pub(crate) fn like_sync_plan(
     remote: &HashSet<String>,
     local: &HashMap<String, i64>,
     seen: &HashMap<String, i64>,
+    unlikes: &HashSet<String>,
 ) -> LikeSyncPlan {
     let mut plan = LikeSyncPlan::default();
 
@@ -1060,19 +1096,23 @@ pub(crate) fn like_sync_plan(
     }
 
     for video_id in seen.keys() {
-        if remote.contains(video_id) {
-            // Лайк снят в профиле, а YouTube его ещё держит — доотправляем
-            // снятие. Запись остаётся, чтобы лайк не вернулся локально.
-            if !local.contains_key(video_id) {
-                plan.push_unlike.push(video_id.clone());
-            }
-        } else if !local.contains_key(video_id) {
+        if !remote.contains(video_id) && !local.contains_key(video_id) {
             plan.forget.push(video_id.clone());
         }
     }
 
+    for video_id in unlikes {
+        // Снятие доотправляем, пока YouTube держит трек в liked.
+        if remote.contains(video_id) && !local.contains_key(video_id) {
+            plan.push_unlike.push(video_id.clone());
+        }
+    }
+
     for video_id in remote {
-        if !local.contains_key(video_id) && !seen.contains_key(video_id) {
+        if !local.contains_key(video_id)
+            && !seen.contains_key(video_id)
+            && !unlikes.contains(video_id)
+        {
             plan.add_local.push(video_id.clone());
         }
     }
@@ -1107,6 +1147,40 @@ pub async fn push_like_to_account(
 }
 
 /// One rating from the panel, forwarded to the connected account.
+/// Отметить явное действие пользователя со звездой YouTube-трека: сверка
+/// лайков отправляет в аккаунт только такие снятия (`ytm_unlikes`).
+/// Для локальных треков и не-трековых id — no-op.
+pub async fn note_star_change(
+    db: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    liked: bool,
+) -> Result<()> {
+    let Some(canonical) = canonical_id(track_id) else {
+        return Ok(());
+    };
+    let Some(video_id) = video_id(&canonical) else {
+        return Ok(());
+    };
+    if liked {
+        sqlx::query("DELETE FROM ytm_unlikes WHERE user_id = ? AND video_id = ?")
+            .bind(user_id)
+            .bind(video_id)
+            .execute(db)
+            .await?;
+    } else {
+        sqlx::query(
+            "INSERT OR IGNORE INTO ytm_unlikes (user_id, video_id, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(video_id)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn push_like(
     state: &YtmState,
     db: &SqlitePool,
@@ -1114,6 +1188,7 @@ pub async fn push_like(
     video_id: &str,
     liked: bool,
 ) -> Result<()> {
+    note_star_change(db, user_id, &format!("{ID_PREFIX}{video_id}"), liked).await?;
     if let Some(cookies) = load_cookies(db, user_id).await? {
         push_like_to_account(state, &cookies, video_id, liked).await?;
     }
@@ -1283,6 +1358,23 @@ pub struct TrackMeta {
     pub year: Option<i64>,
     pub genre: Option<String>,
     pub track: Option<i64>,
+}
+
+/// Заглушка метаданных для трека, которого ещё (или уже) нет в теневой БД:
+/// избранное должно показывать его хотя бы видео-id, а не терять целиком.
+pub fn placeholder_meta(video_id: &str) -> TrackMeta {
+    TrackMeta {
+        video_id: video_id.to_string(),
+        title: video_id.to_string(),
+        artist: String::new(),
+        album: String::new(),
+        duration_ms: 0,
+        thumbnail: String::new(),
+        created_at: 0,
+        year: None,
+        genre: None,
+        track: None,
+    }
 }
 
 /// Метаданные из теневой БД (общие для всех профилей).
@@ -3791,7 +3883,7 @@ mod tests {
     fn like_sync_adds_both_directions() {
         let remote = set(&["aaa", "bbb", "ccc"]);
         let local = map(&[("bbb", 5), ("ccc", 5), ("ddd", 5)]);
-        let plan = like_sync_plan(&remote, &local, &HashMap::new());
+        let plan = like_sync_plan(&remote, &local, &HashMap::new(), &HashSet::new());
         assert_eq!(plan.add_local, vec!["aaa"]);
         assert_eq!(plan.push_like, vec!["ddd"]);
         assert!(plan.remove_local.is_empty());
@@ -3803,7 +3895,7 @@ mod tests {
         let both = set(&["aaa", "bbb"]);
         let local = map(&[("aaa", 5), ("bbb", 5)]);
         let seen = map(&[("aaa", 5), ("bbb", 5)]);
-        let plan = like_sync_plan(&both, &local, &seen);
+        let plan = like_sync_plan(&both, &local, &seen, &HashSet::new());
         assert!(plan.add_local.is_empty());
         assert!(plan.remove_local.is_empty());
         assert!(plan.push_like.is_empty());
@@ -3815,7 +3907,7 @@ mod tests {
         // Раньше такой лайк возвращался и в избранное, и в аккаунт.
         let local = map(&[("aaa", 5)]);
         let seen = map(&[("aaa", 10)]);
-        let plan = like_sync_plan(&HashSet::new(), &local, &seen);
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashSet::new());
         assert_eq!(plan.remove_local, vec!["aaa"]);
         assert_eq!(plan.forget, vec!["aaa"]);
         assert!(plan.push_like.is_empty());
@@ -3823,17 +3915,42 @@ mod tests {
 
     #[test]
     fn unliked_locally_is_unliked_on_youtube() {
+        // Явное снятие в профиле: отметка в `ytm_unlikes` + трек ещё висит
+        // в liked-плейлисте YouTube.
         let remote = set(&["aaa"]);
         let seen = map(&[("aaa", 5)]);
-        let plan = like_sync_plan(&remote, &HashMap::new(), &seen);
+        let unlikes = set(&["aaa"]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &unlikes);
         assert_eq!(plan.push_unlike, vec!["aaa"]);
         assert!(plan.add_local.is_empty());
     }
 
     #[test]
+    fn missing_star_without_explicit_unlike_is_not_pushed() {
+        // Звезда пропала без действия пользователя (чистка сканера, сбой
+        // записи): снимать лайк в аккаунте из-за этого нельзя.
+        let remote = set(&["aaa"]);
+        let seen = map(&[("aaa", 5)]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &HashSet::new());
+        assert!(plan.push_unlike.is_empty());
+        assert!(plan.add_local.is_empty());
+    }
+
+    #[test]
+    fn explicit_unlike_is_not_readded_locally() {
+        // Снятие ещё не доехало до YouTube, но возвращать трек в избранное
+        // сверка не должна.
+        let remote = set(&["aaa"]);
+        let unlikes = set(&["aaa"]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &HashMap::new(), &unlikes);
+        assert!(plan.add_local.is_empty());
+        assert_eq!(plan.push_unlike, vec!["aaa"]);
+    }
+
+    #[test]
     fn unliked_on_both_sides_is_forgotten() {
         let seen = map(&[("aaa", 5)]);
-        let plan = like_sync_plan(&HashSet::new(), &HashMap::new(), &seen);
+        let plan = like_sync_plan(&HashSet::new(), &HashMap::new(), &seen, &HashSet::new());
         assert_eq!(plan.forget, vec!["aaa"]);
     }
 
@@ -3843,7 +3960,7 @@ mod tests {
         // свежая звезда не должна быть затёрта сверкой.
         let local = map(&[("aaa", 20)]);
         let seen = map(&[("aaa", 5)]);
-        let plan = like_sync_plan(&HashSet::new(), &local, &seen);
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashSet::new());
         assert_eq!(plan.push_like, vec!["aaa"]);
         assert!(plan.remove_local.is_empty());
     }
@@ -3852,8 +3969,38 @@ mod tests {
     fn pushed_but_unconfirmed_like_waits_for_youtube() {
         let local = map(&[("aaa", 5)]);
         let seen = map(&[("aaa", 0)]);
-        let plan = like_sync_plan(&HashSet::new(), &local, &seen);
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashSet::new());
         assert_eq!(plan, LikeSyncPlan::default());
+    }
+
+    #[tokio::test]
+    async fn star_change_marks_only_youtube_tracks() {
+        let db = crate::db::test_pool().await;
+        let id = "ytm-dQw4w9WgXcQ";
+        note_star_change(&db, "u1", id, false).await.unwrap();
+        let marked: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ytm_unlikes WHERE user_id = 'u1'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(marked, 1);
+
+        // Повторное снятие не плодит строк, возврат лайка снимает отметку.
+        note_star_change(&db, "u1", id, false).await.unwrap();
+        note_star_change(&db, "u1", id, true).await.unwrap();
+        let marked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ytm_unlikes")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(marked, 0);
+
+        // Локальный трек к лайкам YouTube отношения не имеет.
+        note_star_change(&db, "u1", "local-1", false).await.unwrap();
+        let marked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ytm_unlikes")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(marked, 0);
     }
 
     #[tokio::test]

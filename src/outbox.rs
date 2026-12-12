@@ -87,6 +87,16 @@ pub async fn queue_ytm_like(
         liked,
     };
 
+    // Явное действие пользователя: сверка лайков отправит в аккаунт только
+    // такие снятия, отсутствие звезды снятием не считается.
+    crate::ytm::note_star_change(
+        db,
+        user_id,
+        &format!("{}{}", crate::ytm::ID_PREFIX, video_id),
+        liked,
+    )
+    .await?;
+
     let payload_json = serde_json::to_string(&payload)?;
     let now = chrono::Utc::now().timestamp();
 
