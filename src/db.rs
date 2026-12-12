@@ -127,6 +127,17 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             PRIMARY KEY (user_id, item_id, item_type)
         );
 
+        -- Какие лайки YouTube Music сервер видел у профиля в прошлый раз:
+        -- без этого не отличить «пользователь снял лайк на YouTube» от
+        -- «локальный лайк ещё не доехал». confirmed_at = 0 — отправлено, но
+        -- YouTube пока не показывает трек в liked.
+        CREATE TABLE IF NOT EXISTS ytm_liked (
+            user_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            confirmed_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, video_id)
+        );
+
         CREATE TABLE IF NOT EXISTS dislikes (
             user_id TEXT NOT NULL,
             item_id TEXT NOT NULL,

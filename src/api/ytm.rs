@@ -226,9 +226,9 @@ pub async fn api_radio(
     }
 }
 
-/// Сводит лайки профиля и подключённого аккаунта YouTube Music: liked songs
-/// становятся локальными звёздами, а локальные звёзды треков YouTube, которых
-/// нет в аккаунте, уходят в него.
+/// Сводит лайки профиля и подключённого аккаунта YouTube Music в обе стороны:
+/// liked songs становятся локальными звёздами, локальные звёзды треков
+/// YouTube уходят в аккаунт, а снятые где-то лайки снимаются и в другой части.
 pub async fn api_sync_likes(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,

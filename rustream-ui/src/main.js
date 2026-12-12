@@ -1182,7 +1182,10 @@ async function renderPlaylist(seq, id) {
 
 async function renderFavorites(seq) {
   showLoading();
-  const favorites = await loadFavorites();
+  const [favorites, ytmStatus] = await Promise.all([
+    loadFavorites(),
+    state.ytmStatus || api.getYtmStatus().catch(() => null),
+  ]);
   if (seq !== state.renderSeq) return;
   const songs = favorites.song || [];
   state.currentTracks = songs;
@@ -1191,9 +1194,16 @@ async function renderFavorites(seq) {
     <div class="page">
       ${pageHeader('Избранное', `${songs.length} ${plural(songs.length, 'трек', 'трека', 'треков')}`, {
         eyebrow: 'Моя музыка',
-        actions: songs.length
-          ? `<button class="btn primary" data-action="play-all">${icon('play')} Слушать</button>`
-          : '',
+        actions: [
+          songs.length
+            ? `<button class="btn primary" data-action="play-all">${icon('play')} Слушать</button>`
+            : '',
+          ytmStatus?.connected
+            ? `<button class="btn tonal" data-action="ytm-sync-likes">${icon('heartOutline')} Перенести из YouTube</button>`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(''),
       })}
       ${
         songs.length
@@ -3524,14 +3534,21 @@ document.addEventListener('click', async (event) => {
     if (button) button.disabled = true;
     try {
       const result = await api.syncYtmLikes();
+      cache.favorites = null;
+      cache.ratings = null;
+      cache.meStats = null;
       if (state.ytmPage) await state.ytmPage.reload({ likes: true });
-      const parts = [`в профиль: ${result.addedLocal || 0}`, `в YouTube: ${result.addedYouTube || 0}`];
+      if (location.hash.startsWith('#/favorites')) route();
+      const parts = [`в избранное: ${result.addedLocal || 0}`];
+      if (result.removedLocal) parts.push(`убрано из избранного: ${result.removedLocal}`);
+      parts.push(`в YouTube: ${result.addedYouTube || 0}`);
+      if (result.removedYouTube) parts.push(`снято в YouTube: ${result.removedYouTube}`);
       if (result.failed) parts.push(`не удалось: ${result.failed}`);
       toast(`Лайки синхронизированы · ${parts.join(' · ')}`);
     } catch (error) {
       if (!handleAuthError(error)) toast(error.message, 'error');
     } finally {
-      if (button) button.disabled = false;
+      if (button?.isConnected) button.disabled = false;
     }
     return;
   }

@@ -599,6 +599,8 @@ async fn touch(db: &SqlitePool, video_id: &str) {
 }
 
 /// Сколько треков понадобилось поменять, чтобы лайки совпали с аккаунтом.
+/// Сверка двусторонняя: лайки, снятые на YouTube, убираются из избранного,
+/// а снятые в избранном — снимаются в аккаунте (см. `like_sync_plan`).
 pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Result<Option<Value>> {
     let Some(cookies) = load_cookies(db, user_id).await? else {
         return Ok(None);
@@ -606,24 +608,34 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
     let remote = innertube::liked(&state.client, &cookies, 500).await?;
     remember(db, &remote).await?;
 
-    let remote_ids: HashSet<&str> = remote.iter().map(|song| song.video_id.as_str()).collect();
-    let starred: Vec<String> = sqlx::query_scalar(
-        "SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id LIKE 'ytm-%'",
+    let remote_ids: HashSet<String> = remote.iter().map(|song| song.video_id.clone()).collect();
+    let starred: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT item_id, created_at FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id LIKE 'ytm-%'",
     )
     .bind(user_id)
     .fetch_all(db)
     .await?;
-    let local_ids: HashSet<&str> = starred
-        .iter()
-        .filter_map(|item_id| item_id.strip_prefix(ID_PREFIX))
+    let local: HashMap<String, i64> = starred
+        .into_iter()
+        .filter_map(|(item_id, created_at)| {
+            Some((item_id.strip_prefix(ID_PREFIX)?.to_string(), created_at))
+        })
         .collect();
-
-    let (to_add_local, to_push) = like_plan(&remote_ids, &local_ids);
+    let seen: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT video_id, confirmed_at FROM ytm_liked WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
 
     let now = chrono::Utc::now().timestamp();
+    let plan = like_sync_plan(&remote_ids, &local, &seen);
+
     let mut added_local = 0;
-    for video_id in to_add_local {
-        sqlx::query(
+    for video_id in &plan.add_local {
+        let inserted = sqlx::query(
             "INSERT OR IGNORE INTO stars (user_id, item_id, item_type, created_at)
              VALUES (?, ?, 'track', ?)",
         )
@@ -632,16 +644,72 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
         .bind(now)
         .execute(db)
         .await?;
-        added_local += 1;
+        added_local += inserted.rows_affected();
+    }
+
+    let mut removed_local = 0;
+    for video_id in &plan.remove_local {
+        let deleted = sqlx::query(
+            "DELETE FROM stars WHERE user_id = ? AND item_type = 'track' AND item_id = ?",
+        )
+        .bind(user_id)
+        .bind(format!("{ID_PREFIX}{video_id}"))
+        .execute(db)
+        .await?;
+        removed_local += deleted.rows_affected();
+    }
+
+    for video_id in &plan.confirm {
+        sqlx::query(
+            "INSERT INTO ytm_liked (user_id, video_id, confirmed_at) VALUES (?, ?, ?)
+             ON CONFLICT(user_id, video_id) DO UPDATE SET confirmed_at = excluded.confirmed_at",
+        )
+        .bind(user_id)
+        .bind(video_id)
+        .bind(now)
+        .execute(db)
+        .await?;
+    }
+
+    for video_id in &plan.forget {
+        sqlx::query("DELETE FROM ytm_liked WHERE user_id = ? AND video_id = ?")
+            .bind(user_id)
+            .bind(video_id)
+            .execute(db)
+            .await?;
     }
 
     let mut added_youtube = 0;
+    let mut removed_youtube = 0;
     let mut failed = 0;
-    for video_id in to_push {
-        match push_like_to_account(state, &cookies, video_id, true).await {
-            Ok(()) => added_youtube += 1,
+    for (video_id, liked) in plan
+        .push_like
+        .iter()
+        .map(|id| (id, true))
+        .chain(plan.push_unlike.iter().map(|id| (id, false)))
+    {
+        match push_like_to_account(state, &cookies, video_id, liked).await {
+            Ok(()) if liked => {
+                added_youtube += 1;
+                sqlx::query(
+                    "INSERT INTO ytm_liked (user_id, video_id, confirmed_at) VALUES (?, ?, 0)
+                     ON CONFLICT(user_id, video_id) DO NOTHING",
+                )
+                .bind(user_id)
+                .bind(video_id)
+                .execute(db)
+                .await?;
+            }
+            Ok(()) => removed_youtube += 1,
             Err(error) => {
-                tracing::warn!("YouTube Music: не удалось поставить лайк {video_id}: {error:#}");
+                tracing::warn!(
+                    "YouTube Music: не удалось {} лайк {video_id}: {error:#}",
+                    if liked {
+                        "поставить"
+                    } else {
+                        "снять"
+                    }
+                );
                 failed += 1;
             }
         }
@@ -650,7 +718,9 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
     Ok(Some(json!({
         "likedOnYouTube": remote_ids.len(),
         "addedLocal": added_local,
+        "removedLocal": removed_local,
         "addedYouTube": added_youtube,
+        "removedYouTube": removed_youtube,
         "failed": failed,
     })))
 }
@@ -910,24 +980,89 @@ async fn sync_playlists_with(
     }))
 }
 
-/// Что именно должен поменять обмен лайками: треки, которых нет в профиле,
-/// и профильные звёзды, которых нет в аккаунте YouTube.
-pub(crate) fn like_plan<'a>(
-    remote: &HashSet<&'a str>,
-    local: &HashSet<&'a str>,
-) -> (Vec<&'a str>, Vec<&'a str>) {
-    (
-        remote
-            .iter()
-            .copied()
-            .filter(|id| !local.contains(id))
-            .collect(),
-        local
-            .iter()
-            .copied()
-            .filter(|id| !remote.contains(id))
-            .collect(),
-    )
+/// Что именно должен поменять обмен лайками.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LikeSyncPlan {
+    /// YouTube лайкнул трек, которого нет в избранном профиля.
+    pub add_local: Vec<String>,
+    /// На YouTube лайк снят, а в избранном профиля он ещё есть.
+    pub remove_local: Vec<String>,
+    /// Локальный лайк, которого YouTube ещё не видел.
+    pub push_like: Vec<String>,
+    /// Локальный лайк снят, но YouTube всё ещё показывает трек в liked.
+    pub push_unlike: Vec<String>,
+    /// YouTube подтвердил лайк в этом проходе.
+    pub confirm: Vec<String>,
+    /// Трека больше нет ни локально, ни на YouTube — запись о нём не нужна.
+    pub forget: Vec<String>,
+}
+
+/// Трёхсторонняя сверка: текущие лайки YouTube, избранное профиля и то, что
+/// YouTube показывал в прошлый раз (`seen`, `confirmed_at` из `ytm_liked`).
+///
+/// Прошлое состояние обязательно: без него снятый на YouTube лайк выглядит
+/// как «локальный лайк, которого нет в аккаунте», и сверка возвращала его
+/// обратно — и в избранное, и в аккаунт. Обратный случай (снятие в профиле)
+/// так же не должен возвращаться из `liked`. `confirmed_at == 0` — лайк уже
+/// отправлен, но YouTube ещё не подтвердил его; такой трек не пересылаем и не
+/// трогаем, пока он не появится в списке или не пропадёт.
+///
+/// `local` — id -> `stars.created_at`, `seen` — id -> `confirmed_at`.
+pub(crate) fn like_sync_plan(
+    remote: &HashSet<String>,
+    local: &HashMap<String, i64>,
+    seen: &HashMap<String, i64>,
+) -> LikeSyncPlan {
+    let mut plan = LikeSyncPlan::default();
+
+    for (video_id, created_at) in local {
+        if remote.contains(video_id) {
+            plan.confirm.push(video_id.clone());
+            continue;
+        }
+        match seen.get(video_id) {
+            // YouTube подтверждал этот лайк раньше, а сейчас его нет: лайк
+            // сняли в аккаунте. Своё «перелайкал после снятия» видно по
+            // времени звезды — такой лайк просто доотправляем.
+            Some(&confirmed_at) if confirmed_at > 0 => {
+                if *created_at <= confirmed_at {
+                    plan.remove_local.push(video_id.clone());
+                    plan.forget.push(video_id.clone());
+                } else {
+                    plan.push_like.push(video_id.clone());
+                }
+            }
+            // Уже отправлен, ждём, пока YouTube его покажет.
+            Some(_) => {}
+            None => plan.push_like.push(video_id.clone()),
+        }
+    }
+
+    for video_id in seen.keys() {
+        if remote.contains(video_id) {
+            // Лайк снят в профиле, а YouTube его ещё держит — доотправляем
+            // снятие. Запись остаётся, чтобы лайк не вернулся локально.
+            if !local.contains_key(video_id) {
+                plan.push_unlike.push(video_id.clone());
+            }
+        } else if !local.contains_key(video_id) {
+            plan.forget.push(video_id.clone());
+        }
+    }
+
+    for video_id in remote {
+        if !local.contains_key(video_id) && !seen.contains_key(video_id) {
+            plan.add_local.push(video_id.clone());
+        }
+    }
+
+    plan.add_local.sort_unstable();
+    plan.remove_local.sort_unstable();
+    plan.push_like.sort_unstable();
+    plan.push_unlike.sort_unstable();
+    plan.confirm.sort_unstable();
+    plan.forget.sort_unstable();
+    plan
 }
 
 /// Отправить лайк/снятие лайка в аккаунт: сначала sidecar (эталонная
@@ -3623,23 +3758,81 @@ mod tests {
         assert_eq!(pattern.trim_start_matches('%'), "\\%ok%");
     }
 
-    #[test]
-    fn like_plan_adds_both_directions() {
-        let remote: HashSet<&str> = ["aaa", "bbb", "ccc"].into_iter().collect();
-        let local: HashSet<&str> = ["bbb", "ccc", "ddd"].into_iter().collect();
-        let (mut to_add_local, mut to_push) = like_plan(&remote, &local);
-        to_add_local.sort_unstable();
-        to_push.sort_unstable();
-        assert_eq!(to_add_local, vec!["aaa"]);
-        assert_eq!(to_push, vec!["ddd"]);
+    fn set(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn map(v: &[(&str, i64)]) -> HashMap<String, i64> {
+        v.iter().map(|(k, t)| (k.to_string(), *t)).collect()
     }
 
     #[test]
-    fn like_plan_is_empty_when_likes_match() {
-        let both: HashSet<&str> = ["aaa", "bbb"].into_iter().collect();
-        let (to_add_local, to_push) = like_plan(&both, &both);
-        assert!(to_add_local.is_empty());
-        assert!(to_push.is_empty());
+    fn like_sync_adds_both_directions() {
+        let remote = set(&["aaa", "bbb", "ccc"]);
+        let local = map(&[("bbb", 5), ("ccc", 5), ("ddd", 5)]);
+        let plan = like_sync_plan(&remote, &local, &HashMap::new());
+        assert_eq!(plan.add_local, vec!["aaa"]);
+        assert_eq!(plan.push_like, vec!["ddd"]);
+        assert!(plan.remove_local.is_empty());
+        assert!(plan.push_unlike.is_empty());
+    }
+
+    #[test]
+    fn like_sync_is_empty_when_likes_match() {
+        let both = set(&["aaa", "bbb"]);
+        let local = map(&[("aaa", 5), ("bbb", 5)]);
+        let seen = map(&[("aaa", 5), ("bbb", 5)]);
+        let plan = like_sync_plan(&both, &local, &seen);
+        assert!(plan.add_local.is_empty());
+        assert!(plan.remove_local.is_empty());
+        assert!(plan.push_like.is_empty());
+        assert!(plan.push_unlike.is_empty());
+    }
+
+    #[test]
+    fn unlike_on_youtube_removes_local_star() {
+        // Раньше такой лайк возвращался и в избранное, и в аккаунт.
+        let local = map(&[("aaa", 5)]);
+        let seen = map(&[("aaa", 10)]);
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen);
+        assert_eq!(plan.remove_local, vec!["aaa"]);
+        assert_eq!(plan.forget, vec!["aaa"]);
+        assert!(plan.push_like.is_empty());
+    }
+
+    #[test]
+    fn unliked_locally_is_unliked_on_youtube() {
+        let remote = set(&["aaa"]);
+        let seen = map(&[("aaa", 5)]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &seen);
+        assert_eq!(plan.push_unlike, vec!["aaa"]);
+        assert!(plan.add_local.is_empty());
+    }
+
+    #[test]
+    fn unliked_on_both_sides_is_forgotten() {
+        let seen = map(&[("aaa", 5)]);
+        let plan = like_sync_plan(&HashSet::new(), &HashMap::new(), &seen);
+        assert_eq!(plan.forget, vec!["aaa"]);
+    }
+
+    #[test]
+    fn reliked_locally_after_sync_is_pushed_not_removed() {
+        // Лайк сняли на YouTube, но профиль успел лайкнуть трек снова позже:
+        // свежая звезда не должна быть затёрта сверкой.
+        let local = map(&[("aaa", 20)]);
+        let seen = map(&[("aaa", 5)]);
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen);
+        assert_eq!(plan.push_like, vec!["aaa"]);
+        assert!(plan.remove_local.is_empty());
+    }
+
+    #[test]
+    fn pushed_but_unconfirmed_like_waits_for_youtube() {
+        let local = map(&[("aaa", 5)]);
+        let seen = map(&[("aaa", 0)]);
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen);
+        assert_eq!(plan, LikeSyncPlan::default());
     }
 
     #[tokio::test]
