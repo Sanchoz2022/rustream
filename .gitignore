@@ -12,6 +12,12 @@ deploy/.env
 rustream-ui/node_modules/
 rustream-ui/dist/
 .serena/
+.codegraph/
+node_modules/
+lazygit
+package.json
+package-lock.json
+fix-album-list-size.patch
 rustream
 rustream-musl
 static.tar.gz
