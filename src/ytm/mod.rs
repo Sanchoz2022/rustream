@@ -54,6 +54,11 @@ const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Жанры из MusicBrainz иногда думают пару секунд, но страница не должна
 /// зависать, если sidecar лёг.
 const SIDECAR_TIMEOUT: Duration = Duration::from_secs(8);
+/// Сколько живёт отметка о снятии лайка (`ytm_unlikes`), если YouTube так и
+/// продолжает показывать трек в liked. Внутри этого срока сверка повторяет
+/// снятие, чтобы устаревший список не вернул звезду в избранное; после — лайк
+/// в аккаунте считается поставленным заново и побеждает.
+const UNLIKE_GRACE: i64 = 2 * 3600;
 
 #[derive(Clone)]
 struct Resolved {
@@ -605,7 +610,11 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
     let Some(cookies) = load_cookies(db, user_id).await? else {
         return Ok(None);
     };
-    let remote = innertube::liked(&state.client, &cookies, 500).await?;
+    const LIKED_LIMIT: usize = 500;
+    let remote = innertube::liked(&state.client, &cookies, LIKED_LIMIT).await?;
+    // Обрезанный лимитом список — это не «столько лайков в аккаунте»: треки
+    // за ним сверка просто не видит, поэтому снимать их из избранного нельзя.
+    let truncated = remote.len() >= LIKED_LIMIT;
     remember(db, &remote).await?;
 
     let remote_ids: HashSet<String> = remote.iter().map(|song| song.video_id.clone()).collect();
@@ -629,17 +638,21 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
     .await?
     .into_iter()
     .collect();
-    let unlikes: HashSet<String> =
-        sqlx::query_as::<_, (String,)>("SELECT video_id FROM ytm_unlikes WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .map(|(video_id,)| video_id)
-            .collect();
+    let unlikes: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT video_id, created_at FROM ytm_unlikes WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
 
     let now = chrono::Utc::now().timestamp();
-    let plan = like_sync_plan(&remote_ids, &local, &seen, &unlikes);
+    let mut plan = like_sync_plan(&remote_ids, &local, &seen, &unlikes, now);
+    if truncated {
+        // Трек «пропал» только из обрезанного ответа, а не из аккаунта.
+        plan.remove_local.clear();
+    }
     // Порядок liked-плейлиста: избранное показывает треки в том же порядке.
     let positions: HashMap<&str, i64> = remote
         .iter()
@@ -738,12 +751,10 @@ pub async fn sync_likes(state: &YtmState, db: &SqlitePool, user_id: &str) -> Res
             }
             Ok(()) => {
                 removed_youtube += 1;
-                // Снятие доехало до аккаунта — отметка больше не нужна.
-                sqlx::query("DELETE FROM ytm_unlikes WHERE user_id = ? AND video_id = ?")
-                    .bind(user_id)
-                    .bind(video_id)
-                    .execute(db)
-                    .await?;
+                // Отметку не снимаем: пока YouTube всё ещё показывает трек в
+                // liked, сверка обязана повторить снятие, иначе устаревший
+                // список вернёт звезду в избранное. Отметку уберёт сверка,
+                // когда трек исчезнет из liked (или истечёт срок).
                 sqlx::query(
                     "INSERT INTO ytm_liked (user_id, video_id, confirmed_at) VALUES (?, ?, 0)
                      ON CONFLICT (user_id, video_id) DO NOTHING",
@@ -1060,15 +1071,16 @@ pub(crate) struct LikeSyncPlan {
 /// трогаем, пока он не появится в списке или не пропадёт.
 ///
 /// `local` — id -> `stars.created_at`, `seen` — id -> `confirmed_at`,
-/// `unlikes` — id, снятые пользователем (`ytm_unlikes`). Снятие уходит в
-/// аккаунт только по ней: отсутствие звезды само по себе ничего не значит —
-/// звезда пропадает и без желания пользователя, и тогда снятие уезжало в
-/// аккаунт YouTube вместе со всем избранным.
+/// `unlikes` — id -> `created_at` из `ytm_unlikes`. Снятие уходит в аккаунт
+/// только по ней: отсутствие звезды само по себе ничего не значит — звезда
+/// пропадает и без желания пользователя, и тогда снятие уезжало в аккаунт
+/// YouTube вместе со всем избранным.
 pub(crate) fn like_sync_plan(
     remote: &HashSet<String>,
     local: &HashMap<String, i64>,
     seen: &HashMap<String, i64>,
-    unlikes: &HashSet<String>,
+    unlikes: &HashMap<String, i64>,
+    now: i64,
 ) -> LikeSyncPlan {
     let mut plan = LikeSyncPlan::default();
 
@@ -1101,18 +1113,31 @@ pub(crate) fn like_sync_plan(
         }
     }
 
-    for video_id in unlikes {
-        // Снятие доотправляем, пока YouTube держит трек в liked.
-        if remote.contains(video_id) && !local.contains_key(video_id) {
+    for (video_id, created_at) in unlikes {
+        if !remote.contains(video_id) {
+            // YouTube больше не держит трек в liked: снятие доехало, отметка
+            // больше не нужна.
+            plan.forget.push(video_id.clone());
+        } else if local.contains_key(video_id) {
+            // Трек снова в избранном — отметка устарела.
+            plan.forget.push(video_id.clone());
+        } else if now - created_at > UNLIKE_GRACE {
+            // Снятие отправлено давно, а YouTube всё ещё показывает лайк:
+            // значит в аккаунте его поставили заново. Действие в аккаунте
+            // главнее — отметку убираем и возвращаем звезду.
+            plan.forget.push(video_id.clone());
+        } else {
+            // Снятие доотправляем, пока YouTube держит трек в liked.
             plan.push_unlike.push(video_id.clone());
         }
     }
 
     for video_id in remote {
-        if !local.contains_key(video_id)
-            && !seen.contains_key(video_id)
-            && !unlikes.contains(video_id)
-        {
+        // Избранное — зеркало liked-плейлиста: если звезды нет, а трек в
+        // аккаунте лайкнут (и пользователь не снимал его сам), звезду ставим.
+        // Раньше здесь стояло «уже подтверждён — не трогать», и пропавшая
+        // звезда не возвращалась: профиль показывал 0 из 199.
+        if !local.contains_key(video_id) && !plan.push_unlike.contains(video_id) {
             plan.add_local.push(video_id.clone());
         }
     }
@@ -1123,6 +1148,8 @@ pub(crate) fn like_sync_plan(
     plan.push_unlike.sort_unstable();
     plan.confirm.sort_unstable();
     plan.forget.sort_unstable();
+    // Один и тот же трек может попасть в forget из `seen` и из `ytm_unlikes`.
+    plan.forget.dedup();
     plan
 }
 
@@ -3879,11 +3906,13 @@ mod tests {
         v.iter().map(|(k, t)| (k.to_string(), *t)).collect()
     }
 
+    const NOW: i64 = 10_000;
+
     #[test]
     fn like_sync_adds_both_directions() {
         let remote = set(&["aaa", "bbb", "ccc"]);
         let local = map(&[("bbb", 5), ("ccc", 5), ("ddd", 5)]);
-        let plan = like_sync_plan(&remote, &local, &HashMap::new(), &HashSet::new());
+        let plan = like_sync_plan(&remote, &local, &HashMap::new(), &HashMap::new(), NOW);
         assert_eq!(plan.add_local, vec!["aaa"]);
         assert_eq!(plan.push_like, vec!["ddd"]);
         assert!(plan.remove_local.is_empty());
@@ -3895,7 +3924,7 @@ mod tests {
         let both = set(&["aaa", "bbb"]);
         let local = map(&[("aaa", 5), ("bbb", 5)]);
         let seen = map(&[("aaa", 5), ("bbb", 5)]);
-        let plan = like_sync_plan(&both, &local, &seen, &HashSet::new());
+        let plan = like_sync_plan(&both, &local, &seen, &HashMap::new(), NOW);
         assert!(plan.add_local.is_empty());
         assert!(plan.remove_local.is_empty());
         assert!(plan.push_like.is_empty());
@@ -3903,11 +3932,25 @@ mod tests {
     }
 
     #[test]
+    fn wiped_stars_are_restored_from_youtube() {
+        // Скриншот: «на YouTube: 199 · в избранное: 0». Все лайки подтверждены
+        // в прошлых проходах, звёзды вычищены сканером — сверка должна
+        // вернуть все 199 в избранное и ничего не снять в аккаунте.
+        let ids: Vec<String> = (0..199).map(|n| format!("vid{n:08}")).collect();
+        let remote: HashSet<String> = ids.iter().cloned().collect();
+        let seen: HashMap<String, i64> = ids.iter().map(|id| (id.clone(), 5)).collect();
+        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &HashMap::new(), NOW);
+        assert_eq!(plan.add_local.len(), 199);
+        assert!(plan.push_unlike.is_empty());
+        assert!(plan.remove_local.is_empty());
+    }
+
+    #[test]
     fn unlike_on_youtube_removes_local_star() {
         // Раньше такой лайк возвращался и в избранное, и в аккаунт.
         let local = map(&[("aaa", 5)]);
         let seen = map(&[("aaa", 10)]);
-        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashSet::new());
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashMap::new(), NOW);
         assert_eq!(plan.remove_local, vec!["aaa"]);
         assert_eq!(plan.forget, vec!["aaa"]);
         assert!(plan.push_like.is_empty());
@@ -3919,21 +3962,22 @@ mod tests {
         // в liked-плейлисте YouTube.
         let remote = set(&["aaa"]);
         let seen = map(&[("aaa", 5)]);
-        let unlikes = set(&["aaa"]);
-        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &unlikes);
+        let unlikes = map(&[("aaa", NOW - 60)]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &unlikes, NOW);
         assert_eq!(plan.push_unlike, vec!["aaa"]);
         assert!(plan.add_local.is_empty());
     }
 
     #[test]
-    fn missing_star_without_explicit_unlike_is_not_pushed() {
+    fn missing_star_without_explicit_unlike_is_restored_not_pushed() {
         // Звезда пропала без действия пользователя (чистка сканера, сбой
-        // записи): снимать лайк в аккаунте из-за этого нельзя.
+        // записи): лайк в аккаунте не снимаем, а звезду возвращаем — ровно
+        // случай со скриншота «на YouTube: 199 · в избранное: 0».
         let remote = set(&["aaa"]);
         let seen = map(&[("aaa", 5)]);
-        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &HashSet::new());
+        let plan = like_sync_plan(&remote, &HashMap::new(), &seen, &HashMap::new(), NOW);
         assert!(plan.push_unlike.is_empty());
-        assert!(plan.add_local.is_empty());
+        assert_eq!(plan.add_local, vec!["aaa"]);
     }
 
     #[test]
@@ -3941,16 +3985,60 @@ mod tests {
         // Снятие ещё не доехало до YouTube, но возвращать трек в избранное
         // сверка не должна.
         let remote = set(&["aaa"]);
-        let unlikes = set(&["aaa"]);
-        let plan = like_sync_plan(&remote, &HashMap::new(), &HashMap::new(), &unlikes);
+        let unlikes = map(&[("aaa", NOW - 60)]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &HashMap::new(), &unlikes, NOW);
         assert!(plan.add_local.is_empty());
         assert_eq!(plan.push_unlike, vec!["aaa"]);
     }
 
     #[test]
+    fn stale_liked_list_does_not_resurrect_unlike() {
+        // Снятие уже ушло в аккаунт, но YouTube отдаёт устаревший liked-список
+        // с этим треком: сверка повторяет снятие, а не возвращает звезду.
+        let remote = set(&["aaa"]);
+        let unlikes = map(&[("aaa", NOW - 600)]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &HashMap::new(), &unlikes, NOW);
+        assert_eq!(plan.push_unlike, vec!["aaa"]);
+        assert!(plan.add_local.is_empty());
+        assert!(plan.forget.is_empty());
+    }
+
+    #[test]
+    fn unlike_marker_is_dropped_once_youtube_loses_the_track() {
+        let unlikes = map(&[("aaa", NOW - 600)]);
+        let plan = like_sync_plan(
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &unlikes,
+            NOW,
+        );
+        assert!(plan.push_unlike.is_empty());
+        assert_eq!(plan.forget, vec!["aaa"]);
+    }
+
+    #[test]
+    fn relike_on_youtube_wins_after_the_marker_expires() {
+        // В аккаунте трек снова лайкнули — отметка о снятии устарела, звезда
+        // возвращается в избранное.
+        let remote = set(&["aaa"]);
+        let unlikes = map(&[("aaa", NOW - UNLIKE_GRACE - 1)]);
+        let plan = like_sync_plan(&remote, &HashMap::new(), &HashMap::new(), &unlikes, NOW);
+        assert!(plan.push_unlike.is_empty());
+        assert_eq!(plan.add_local, vec!["aaa"]);
+        assert_eq!(plan.forget, vec!["aaa"]);
+    }
+
+    #[test]
     fn unliked_on_both_sides_is_forgotten() {
         let seen = map(&[("aaa", 5)]);
-        let plan = like_sync_plan(&HashSet::new(), &HashMap::new(), &seen, &HashSet::new());
+        let plan = like_sync_plan(
+            &HashSet::new(),
+            &HashMap::new(),
+            &seen,
+            &HashMap::new(),
+            NOW,
+        );
         assert_eq!(plan.forget, vec!["aaa"]);
     }
 
@@ -3960,7 +4048,7 @@ mod tests {
         // свежая звезда не должна быть затёрта сверкой.
         let local = map(&[("aaa", 20)]);
         let seen = map(&[("aaa", 5)]);
-        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashSet::new());
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashMap::new(), NOW);
         assert_eq!(plan.push_like, vec!["aaa"]);
         assert!(plan.remove_local.is_empty());
     }
@@ -3969,7 +4057,7 @@ mod tests {
     fn pushed_but_unconfirmed_like_waits_for_youtube() {
         let local = map(&[("aaa", 5)]);
         let seen = map(&[("aaa", 0)]);
-        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashSet::new());
+        let plan = like_sync_plan(&HashSet::new(), &local, &seen, &HashMap::new(), NOW);
         assert_eq!(plan, LikeSyncPlan::default());
     }
 
