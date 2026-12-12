@@ -1412,6 +1412,7 @@ async fn get_music_directory(
 async fn get_album_list(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
+    uri: axum::http::Uri,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
@@ -1494,7 +1495,12 @@ async fn get_album_list(
     // При фильтре по жанру берём только совпавшие альбомы: их жанры живут
     // в ytm_albums и тоже попадают в getGenres.
     let config = state.read().await.config.clone();
-    if config.ytm_enabled && offset == 0 && from_year.is_none() && to_year.is_none() {
+    if config.ytm_enabled
+        && offset == 0
+        && from_year.is_none()
+        && to_year.is_none()
+        && matches!(kind.as_str(), "alphabeticalByName" | "newest")
+    {
         let ytm_albums: Vec<(String, String, String, String, i64, i64, Option<i64>, i64)> =
             match &genre_variants {
                 Some(variants) => {
@@ -1515,6 +1521,8 @@ async fn get_album_list(
                     .await
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|album| album.track_count > 0 && !album.album.trim().is_empty())
+                    .take(size as usize)
                     .map(|album| {
                         (
                             album.id,
@@ -1544,7 +1552,11 @@ async fn get_album_list(
         }
     }
 
-    ok(json!({ "albumList2": { "album": albums }, "albumList": { "album": albums } }))
+    if uri.path().contains("getAlbumList2") {
+        ok(json!({ "albumList2": { "album": albums } }))
+    } else {
+        ok(json!({ "albumList": { "album": albums } }))
+    }
 }
 
 async fn get_random_songs(
