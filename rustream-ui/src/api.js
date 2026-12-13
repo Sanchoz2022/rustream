@@ -251,9 +251,33 @@ export function updatePlay(playId, positionMs, completed = false) {
   });
 }
 
-export async function getLiveQueue(count = 40) {
-  const data = await jsonFetch(`/api/live/queue?count=${count}`);
+export async function createLiveSession(mode) {
+  const data = await jsonFetch('/api/live/session', {
+    method: 'POST',
+    body: JSON.stringify(mode ? { mode } : {}),
+  });
+  return { sessionId: data.session_id, mode: data.mode, tracks: data.tracks || [] };
+}
+
+export async function getLiveSessionNext(sessionId, count = 8) {
+  const data = await jsonFetch(
+    `/api/live/session/${encodeURIComponent(sessionId)}/next?count=${count}`,
+  );
   return data.tracks || [];
+}
+
+export function sendLiveFeedback(sessionId, trackId, kind, positionMs = 0) {
+  return jsonFetch(`/api/live/session/${encodeURIComponent(sessionId)}/feedback`, {
+    method: 'POST',
+    body: JSON.stringify({ track_id: trackId, kind, position_ms: positionMs }),
+  });
+}
+
+export function setLiveSessionMode(sessionId, mode) {
+  return jsonFetch(`/api/live/session/${encodeURIComponent(sessionId)}/mode`, {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
 }
 
 export async function getMixes() {

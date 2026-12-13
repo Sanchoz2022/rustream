@@ -269,6 +269,7 @@ export class Player extends EventTarget {
       }
     }
 
+    if (!auto && this.track) this.dispatchEvent(new CustomEvent('skip', { detail: this.track }));
     await this.playAt(nextIndex);
   }
 
@@ -279,6 +280,7 @@ export class Player extends EventTarget {
       return;
     }
     const index = this.index > 0 ? this.index - 1 : this.queue.length - 1;
+    if (this.track) this.dispatchEvent(new CustomEvent('skip', { detail: this.track }));
     await this.playAt(index);
   }
 
@@ -313,6 +315,7 @@ export class Player extends EventTarget {
 
   async _onEnded() {
     this._finalizePlay(true);
+    if (this.track) this.dispatchEvent(new CustomEvent('finish', { detail: this.track }));
     if (this.repeat === 'one') {
       this.audio.currentTime = 0;
       this._beginPlay(this.track);

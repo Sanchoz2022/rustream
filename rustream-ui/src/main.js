@@ -36,6 +36,7 @@ const state = {
   authConfig: null,
   lastfmConfig: null,
   liveMode: false,
+  liveSessionId: null,
   liveMixes: [],
   renderSeq: 0,
 };
@@ -1379,11 +1380,17 @@ async function setTrackRating(trackId, rating) {
 async function toggleLike(trackId) {
   const liked = state.favorites.has(trackId);
   await setTrackRating(trackId, liked ? 0 : 1);
+  if (player.track && player.track.id === trackId) {
+    liveFeedback(player.track, liked ? 'unlike' : 'like');
+  }
 }
 
 async function toggleDislike(trackId) {
   const disliked = state.dislikes.has(trackId);
   await setTrackRating(trackId, disliked ? 0 : -1);
+  if (player.track && player.track.id === trackId) {
+    liveFeedback(player.track, disliked ? 'unlike' : 'dislike');
+  }
 }
 
 function updatePlayerRating() {
@@ -2057,6 +2064,7 @@ async function bootstrap() {
 
 function setLiveMode(value) {
   state.liveMode = !!value;
+  if (!value) state.liveSessionId = null;
   player.setLiveMode(!!value);
 }
 
@@ -2166,11 +2174,12 @@ function restorePlayback() {
 async function startLive() {
   try {
     toast('Собираю персональный поток…');
-    const tracks = await api.getLiveQueue(40);
-    if (!tracks.length) return toast('В библиотеке пока нет треков', 'warn');
+    const session = await api.createLiveSession();
+    if (!session.tracks.length) return toast('В библиотеке пока нет треков', 'warn');
     setLiveMode(true);
-    state.currentTracks = tracks;
-    await player.playTracks(tracks, 0);
+    state.liveSessionId = session.sessionId;
+    state.currentTracks = session.tracks;
+    await player.playTracks(session.tracks, 0);
     toast('Live включён');
     if (location.hash.startsWith('#/live')) route();
   } catch (error) {
@@ -4082,11 +4091,11 @@ document.addEventListener('visibilitychange', () => {
   if (location.hash.startsWith('#/ytm')) state.ytmPage?.reload({ likes: false });
 });
 
-// Live auto-refill: when the queue ends, ask the server for the next batch.
+// Live auto-refill: when the queue ends, ask the session for the next batch.
 player.addEventListener('queueend', async () => {
-  if (!state.liveMode) return;
+  if (!state.liveMode || !state.liveSessionId) return;
   try {
-    const tracks = await api.getLiveQueue(25);
+    const tracks = await api.getLiveSessionNext(state.liveSessionId, 25);
     const existing = new Set(player.queue.map((track) => track.id));
     const fresh = tracks.filter((track) => !existing.has(track.id));
     if (!fresh.length) {
@@ -4099,6 +4108,18 @@ player.addEventListener('queueend', async () => {
     if (!handleAuthError(error)) toast(error.message, 'error');
   }
 });
+
+// Live feedback: play/finish/skip/like/dislike уезжают в сессию волны,
+// чтобы сервер учитывал их при сборе следующей порции.
+function liveFeedback(track, kind) {
+  if (!state.liveMode || !state.liveSessionId || !track) return;
+  const positionMs = Math.round((player.audio?.currentTime || 0) * 1000);
+  api.sendLiveFeedback(state.liveSessionId, track.id, kind, positionMs).catch(() => {});
+}
+
+player.addEventListener('track', (event) => liveFeedback(event.detail, 'play'));
+player.addEventListener('finish', (event) => liveFeedback(event.detail, 'finish'));
+player.addEventListener('skip', (event) => liveFeedback(event.detail, 'skip'));
 
 // Login / register switch
 $('#auth-toggle-register').addEventListener('click', () => showRegister($('#register-invite')?.value || ''));

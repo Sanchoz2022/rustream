@@ -400,6 +400,35 @@ deploy/              deploy.sh, .env.example, rustream.service
   треки; сами файлы сканируются отдельно.
 - Свободной регистрации нет: только по приглашению или через администратора.
 
+## Проверка
+
+Smoke-проверка работающего сервера (Subsonic-API + волна Live):
+
+```bash
+# сервер уже запущен (например ./deploy/deploy.sh или cargo run --release)
+SMOKE_URL=http://127.0.0.1:8080 \
+SMOKE_USER=иван SMOKE_PASSWORD=пароль \
+  ./scripts/smoke.sh
+```
+
+Скрипт проверяет по очереди:
+
+1. `/rest/ping` — сервер отвечает;
+2. `/rest/getArtists` — каталог с группами букв;
+3. `/rest/getAlbumList2?type=random&size=20` — не больше 20 альбомов и ответ меньше 100 КБ
+   (раньше сюда дописывался весь каталог YouTube Music);
+4. `/rest/getSimilarSongs2?id=<трек>` — корневой элемент `similarSongs2` собирается движком
+   волны (библиотека того же артиста/жанра + ListenBrainz + радио YouTube Music);
+5. `POST /api/live/session` и `GET /api/live/session/<id>/next` — сессионная волна
+   выдаёт порцию треков (нужна cookie веб-сессии; без неё шаг сообщит SKIP).
+
+Ручная проверка Live в интерфейсе: кнопка «Включить Live» создаёт сессию
+(`POST /api/live/session`), очередь автоматически продлевается вызовами
+`.../next`, а play/finish/skip/лайк/дизлайк уходят в `.../feedback` и меняют
+подбор следующей порции. Режим волны (familiar/mixed/discover/popular) можно
+задать в `config.toml` секцией `[live]` (`default_mode`, доли источников
+`[live.mixed]` и т.д.).
+
 ## Tauri
 
 Веб-интерфейс не зависит от серверного рендеринга и использует только HTTP API,
