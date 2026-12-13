@@ -139,11 +139,6 @@ impl Hub {
         provider.like(&id, user_id, on).await
     }
 
-    pub async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()> {
-        let (provider, id) = self.route(id);
-        provider.report_play(&id, user_id, played_at).await
-    }
-
     pub async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>> {
         // Try local first, then YT
         let local = self

@@ -501,29 +501,48 @@ async fn sync_pending(state: &Arc<RwLock<AppState>>) -> Result<()> {
         String,
         Option<String>,
         i64,
+        i64,
     )> = sqlx::query_as(
-        "SELECT s.id, s.user_id, s.artist, s.title, s.album, s.track_id, s.mbid, s.played_at
+        "SELECT s.id, s.user_id, s.artist, s.title, s.album, s.track_id, s.mbid, s.played_at,
+                s.duration_ms
              FROM scrobbles s
              JOIN users u ON u.user_id = s.user_id
              WHERE s.synced_to_lb = 0
                AND u.listenbrainz_token IS NOT NULL
                AND u.scrobble_enabled = 1
+               AND (u.scrobble_ytm = 1 OR s.track_id NOT LIKE ?)
              ORDER BY s.user_id, s.played_at ASC
              LIMIT 2000",
     )
+    .bind(format!("{}%", crate::ytm::ID_PREFIX))
     .fetch_all(&db)
     .await
     .unwrap_or_default();
 
     let mut by_user: BTreeMap<
         String,
-        Vec<(i64, String, String, String, String, Option<String>, i64)>,
+        Vec<(
+            i64,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        )>,
     > = BTreeMap::new();
-    for (id, user_id, artist, title, album, track_id, mbid, played_at) in rows {
-        by_user
-            .entry(user_id)
-            .or_default()
-            .push((id, artist, title, album, track_id, mbid, played_at));
+    for (id, user_id, artist, title, album, track_id, mbid, played_at, duration_ms) in rows {
+        by_user.entry(user_id).or_default().push((
+            id,
+            artist,
+            title,
+            album,
+            track_id,
+            mbid,
+            played_at,
+            duration_ms,
+        ));
     }
 
     for (user_id, items) in by_user {
@@ -542,12 +561,12 @@ async fn sync_pending(state: &Arc<RwLock<AppState>>) -> Result<()> {
             let listens: Vec<LbListen> = chunk
                 .iter()
                 .map(
-                    |(_, artist, title, album, _track_id, mbid, played_at)| LbListen {
+                    |(_, artist, title, album, _track_id, mbid, played_at, duration_ms)| LbListen {
                         artist: artist.clone(),
                         title: title.clone(),
                         album: album.clone(),
                         mbid: mbid.clone(),
-                        duration_ms: 0,
+                        duration_ms: *duration_ms,
                         listened_at: *played_at,
                     },
                 )

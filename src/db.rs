@@ -288,6 +288,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             title TEXT NOT NULL,
             album TEXT NOT NULL DEFAULT '',
             mbid TEXT,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
             played_at INTEGER NOT NULL,
             synced_to_lb INTEGER NOT NULL DEFAULT 0
         );
@@ -368,6 +369,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ("users", "lb_username", "TEXT"),
         ("playlists", "user_id", "TEXT"),
         ("playlists", "synced_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("scrobbles", "duration_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("playlists", "remote_count", "INTEGER NOT NULL DEFAULT 0"),
         ("users", "theme", "TEXT"),
         ("users", "ytm_cookies_enc", "TEXT"),

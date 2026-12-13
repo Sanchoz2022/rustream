@@ -116,7 +116,6 @@ pub trait Provider: Send + Sync {
         headers: &HeaderMap,
     ) -> ProviderResult<Response>;
     async fn like(&self, id: &str, user_id: &str, on: bool) -> ProviderResult<()>;
-    async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()>;
     async fn top_songs(&self, artist: &str, count: usize) -> ProviderResult<Vec<Track>>;
     async fn similar_songs(&self, seed_id: &str, count: usize) -> ProviderResult<Vec<Track>>;
     async fn random_songs(&self, count: usize, user_id: &str) -> ProviderResult<Vec<Track>>;

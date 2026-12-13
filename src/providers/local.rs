@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::db;
-use crate::scrobble;
 use axum::{http::HeaderMap, response::Response};
 use sqlx::SqlitePool;
 
@@ -407,45 +406,6 @@ impl Provider for LocalProvider {
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?;
         }
-        Ok(())
-    }
-
-    async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()> {
-        let local_id = self
-            .strip_local_prefix(id)
-            .ok_or_else(|| ProviderError::NotFound(format!("Invalid local track ID: {}", id)))?;
-
-        // Record in local plays table
-        sqlx::query(
-            "INSERT INTO plays (user_id, track_id, started_at, ended_at, position_ms, duration_ms, completed, source)
-             VALUES (?, ?, ?, ?, 0, 0, 1, 'subsonic')"
-        )
-        .bind(user_id)
-        .bind(&local_id)
-        .bind(played_at)
-        .bind(played_at)
-        .execute(&self.db)
-        .await
-        .map_err(|e| ProviderError::Internal(e.to_string()))?;
-
-        // Also queue for ListenBrainz/Last.fm via outbox
-        scrobble::queue_submission(
-            &self.db,
-            user_id,
-            &format!("{}{}", LOCAL_PREFIX, local_id),
-            &scrobble::TrackInfo {
-                artist: String::new(),
-                title: String::new(),
-                album: String::new(),
-                duration_ms: 0,
-                mbid: None,
-            },
-            played_at,
-            None,
-        )
-        .await
-        .map_err(|e| ProviderError::Internal(e.to_string()))?;
-
         Ok(())
     }
 

@@ -22,6 +22,8 @@ pub struct ScrobblePayload {
     pub mbid: Option<String>,
     pub played_at: i64,
     pub submission: bool,
+    #[serde(default)]
+    pub duration_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +46,7 @@ pub async fn queue_scrobble(
     artist: &str,
     title: &str,
     album: &str,
+    duration_ms: i64,
     mbid: Option<String>,
     played_at: i64,
     submission: bool,
@@ -56,6 +59,7 @@ pub async fn queue_scrobble(
         mbid,
         played_at,
         submission,
+        duration_ms,
     };
 
     let payload_json = serde_json::to_string(&payload)?;
@@ -260,33 +264,19 @@ async fn process_scrobble(
     let config = app.config.clone();
     drop(app);
 
-    // Send to ListenBrainz if user has token
-    let lb_token: Option<String> =
-        sqlx::query_scalar("SELECT listenbrainz_token FROM users WHERE user_id = ?")
+    // Настройки пользователя: выключенный скробблинг не доставляется ни в
+    // ListenBrainz, ни в Last.fm; `scrobble_ytm` отсекает только YouTube.
+    let settings: Option<(i64, i64)> =
+        sqlx::query_as("SELECT scrobble_enabled, scrobble_ytm FROM users WHERE user_id = ?")
             .bind(user_id)
             .fetch_optional(db)
-            .await?
-            .flatten();
+            .await?;
+    let (enabled, ytm_enabled) = settings.unwrap_or((1, 1));
+    let allowed =
+        crate::scrobble::scrobbling_allowed(enabled != 0, ytm_enabled != 0, &payload.track_id);
 
-    if let Some(token) = lb_token {
-        let client = crate::lb::LbClient::new(&config.listenbrainz_url)?;
-        let listen = crate::lb::LbListen {
-            artist: payload.artist.clone(),
-            title: payload.title.clone(),
-            album: payload.album.clone(),
-            mbid: payload.mbid.clone(),
-            duration_ms: 0,
-            listened_at: payload.played_at,
-        };
-
-        if payload.submission {
-            client.submit_listens(&token, &[listen]).await?;
-        } else {
-            client.playing_now(&token, &listen).await?;
-        }
-    }
-
-    // Send to Last.fm if user has session
+    // Send to Last.fm if user has session. ListenBrainz доставляется
+    // отдельным воркером из очереди scrobbles, чтобы listen не ушёл дважды.
     let lfm_session: Option<String> =
         sqlx::query_scalar("SELECT lastfm_session_key FROM users WHERE user_id = ?")
             .bind(user_id)
@@ -299,26 +289,14 @@ async fn process_scrobble(
             artist: payload.artist,
             title: payload.title,
             album: payload.album,
-            duration_ms: 0,
+            duration_ms: payload.duration_ms,
             mbid: payload.mbid,
         };
 
-        if payload.submission {
+        if allowed && payload.submission {
             crate::scrobble::scrobble_lastfm(&config, &session, &track_info, payload.played_at)
                 .await?;
-        } else {
-            // For now playing, we could add a separate function if needed
         }
-    }
-
-    // Update scrobbles table
-    if payload.submission {
-        sqlx::query("UPDATE scrobbles SET synced_to_lb = 1 WHERE user_id = ? AND track_id = ? AND played_at = ?")
-            .bind(user_id)
-            .bind(&payload.track_id)
-            .bind(payload.played_at)
-            .execute(db)
-            .await?;
     }
 
     Ok(())

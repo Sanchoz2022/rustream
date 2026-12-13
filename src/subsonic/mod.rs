@@ -3220,7 +3220,10 @@ async fn warm_ytm_playlist(
 /// - submission=true (факт прослушивания): дедуп ±60 секунд, запись в
 ///   локальную очередь `scrobbles`, которую воркер доставляет в ListenBrainz
 ///   от имени конкретного пользователя (ретраи, 429-бэкофф, история не
-///   теряется). Last.fm, как и раньше, уходит напрямую.
+///   теряется). Last.fm уходит из той же очереди outbox.
+///
+/// Метаданные резолвятся на сервере (с live-догрузкой для «холодных» треков
+/// YouTube Music), поэтому в ListenBrainz не уходят пустые artist/title.
 async fn scrobble(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
@@ -3241,6 +3244,12 @@ async fn scrobble(
         .filter(|(key, _)| key == "time")
         .filter_map(|(_, value)| value.parse::<i64>().ok())
         .collect();
+    // OpenSubsonic: position — сколько миллисекунд трека реально проиграно.
+    let positions: Vec<i64> = params
+        .iter()
+        .filter(|(key, _)| key == "position")
+        .filter_map(|(_, value)| value.parse::<i64>().ok())
+        .collect();
     // По спецификации submission по умолчанию true.
     let submission = params
         .iter()
@@ -3248,10 +3257,18 @@ async fn scrobble(
         .map(|(_, value)| value == "true" || value == "1")
         .unwrap_or(true);
 
-    let hub = {
+    let (db, config, ytm) = {
         let app = state.read().await;
-        app.hub.clone()
+        (app.db.clone(), app.config.clone(), app.ytm.clone())
     };
+    let settings: Option<(i64, i64)> =
+        sqlx::query_as("SELECT scrobble_enabled, scrobble_ytm FROM users WHERE user_id = ?")
+            .bind(&user.user_id)
+            .fetch_optional(&db)
+            .await
+            .ok()
+            .flatten();
+    let (enabled, ytm_enabled) = settings.unwrap_or((1, 1));
     let now = chrono::Utc::now().timestamp();
 
     for (index, id) in ids.iter().enumerate() {
@@ -3261,18 +3278,80 @@ async fn scrobble(
             .copied()
             .unwrap_or(0);
         let played_at = crate::scrobble::normalize_played_at(raw_time, now);
+        // API отдаёт локальные треки как `l:<track_id>`, библиотека хранит bare id.
+        let track_id = crate::scrobble::normalize_track_id(id);
+
+        let Some(info) =
+            crate::scrobble::track_info_resolved(&ytm, &db, &user.user_id, track_id).await
+        else {
+            tracing::debug!("scrobble: track {} not found", id);
+            continue;
+        };
 
         if !submission {
-            // Now Playing: report play to Hub (will queue to outbox)
-            if let Err(e) = hub.report_play(id, &user.user_id, played_at).await {
-                tracing::debug!("now_playing report failed for {}: {}", id, e);
-            }
+            // Now Playing: только playing_now в ListenBrainz, без истории.
+            crate::scrobble::now_playing(&db, &config, &user.user_id, track_id, &info).await;
             continue;
         }
 
-        // Факт прослушивания: report to Hub (will queue to outbox for LB/Last.fm/YT)
-        if let Err(e) = hub.report_play(id, &user.user_id, played_at).await {
-            tracing::warn!("scrobble report failed for {}: {}", id, e);
+        // Факт прослушивания: дедуп ±60с и очередь доставки LB/Last.fm.
+        let queued = match crate::scrobble::queue_submission(
+            &db,
+            &user.user_id,
+            track_id,
+            &info,
+            played_at,
+            info.mbid.as_deref(),
+        )
+        .await
+        {
+            Ok(queued) => queued,
+            Err(error) => {
+                tracing::warn!("scrobble queue failed for {}: {error:#}", id);
+                true
+            }
+        };
+        if !queued {
+            continue;
+        }
+
+        // Локальная история: завершённое прослушивание с реальной длительностью.
+        // position (OpenSubsonic) уточняет, сколько трека реально проиграно.
+        let listened_ms = positions
+            .get(index)
+            .or_else(|| positions.first())
+            .copied()
+            .unwrap_or(info.duration_ms)
+            .clamp(0, info.duration_ms.max(0));
+        let history = sqlx::query(
+            "INSERT INTO plays
+                 (user_id, track_id, started_at, ended_at, position_ms, duration_ms, completed, scrobbled, source)
+             VALUES (?, ?, ?, ?, ?, ?, 1, 1, 'subsonic')",
+        )
+        .bind(&user.user_id)
+        .bind(track_id)
+        .bind(played_at)
+        .bind(played_at + listened_ms / 1000)
+        .bind(listened_ms)
+        .bind(info.duration_ms)
+        .execute(&db)
+        .await;
+        if let Err(error) = history {
+            tracing::warn!("play history write failed for {}: {error:#}", id);
+        }
+
+        // История YouTube Music — тоже внешний сервис, уважаем настройки.
+        let external_allowed =
+            crate::scrobble::scrobbling_allowed(enabled != 0, ytm_enabled != 0, track_id);
+        if external_allowed {
+            if let Some(video_id) = crate::ytm::video_id(track_id) {
+                if let Err(error) =
+                    crate::scrobble::queue_ytm_history(&db, &user.user_id, video_id, played_at)
+                        .await
+                {
+                    tracing::debug!("ytm history queue failed for {}: {error:#}", id);
+                }
+            }
         }
     }
 

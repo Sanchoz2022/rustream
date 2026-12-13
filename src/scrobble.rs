@@ -43,9 +43,18 @@ struct ScrobbleSettings {
     scrobble_ytm: i64,
 }
 
+/// API отдаёт локальные треки как `l:<track_id>`, библиотека хранит bare id.
+/// Нормализует id из запросов клиентов перед запросами к `tracks`/`plays`.
+pub fn normalize_track_id(track_id: &str) -> &str {
+    track_id
+        .strip_prefix(crate::providers::LOCAL_PREFIX)
+        .unwrap_or(track_id)
+}
+
 /// Metadata for scrobbling. `ytm-` ids are looked up in the shared YouTube
 /// Music shadow DB, because they have no row in the local library.
 pub async fn track_info(db: &SqlitePool, _user_id: &str, track_id: &str) -> Option<TrackInfo> {
+    let track_id = normalize_track_id(track_id);
     let row: Option<(String, String, String, i64)> = sqlx::query_as(
         "SELECT t.title, ar.name, a.title, t.duration_ms
          FROM tracks t
@@ -119,8 +128,8 @@ pub fn normalize_played_at(raw_time: i64, now: i64) -> i64 {
 }
 
 /// submission=true: дедуп ±60с и запись в outbox для ListenBrainz/Last.fm.
-/// Возвращает true, если запись легла в очередь (false — дубликат или скробблинг
-/// запрещён настройками пользователя).
+/// Возвращает true, если запись легла в очередь (false — дубликат в пределах
+/// окна дедупа). Настройки скробблинга проверяются при доставке из outbox.
 pub async fn queue_submission(
     db: &SqlitePool,
     user_id: &str,
@@ -147,8 +156,9 @@ pub async fn queue_submission(
     }
 
     let result = sqlx::query(
-        "INSERT OR IGNORE INTO scrobbles (user_id, track_id, artist, title, album, mbid, played_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO scrobbles
+             (user_id, track_id, artist, title, album, mbid, duration_ms, played_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user_id)
     .bind(track_id)
@@ -156,6 +166,7 @@ pub async fn queue_submission(
     .bind(&info.title)
     .bind(&info.album)
     .bind(mbid)
+    .bind(info.duration_ms)
     .bind(played_at)
     .execute(db)
     .await?;
@@ -169,6 +180,7 @@ pub async fn queue_submission(
             &info.artist,
             &info.title,
             &info.album,
+            info.duration_ms,
             mbid.map(|s| s.to_string()),
             played_at,
             true,
@@ -193,6 +205,7 @@ pub async fn queue_now_playing(
         &info.artist,
         &info.title,
         &info.album,
+        info.duration_ms,
         None,
         played_at,
         false,
@@ -288,7 +301,7 @@ pub async fn record_start(
          VALUES (?, ?, ?, 0, ?, 0, 0, ?)",
     )
     .bind(user_id)
-    .bind(track_id)
+    .bind(normalize_track_id(track_id))
     .bind(now)
     .bind(info.duration_ms)
     .bind(source)
@@ -301,7 +314,7 @@ pub async fn record_start(
 /// the usual threshold (half the track or four minutes).
 pub async fn update_play(
     db: &SqlitePool,
-    config: &Config,
+    _config: &Config,
     user_id: &str,
     play_id: i64,
     position_ms: i64,
@@ -379,18 +392,6 @@ pub async fn update_play(
                 }
                 Err(error) => tracing::warn!("scrobble queue failed: {error:#}"),
             }
-        }
-
-        let lastfm_key = settings.lastfm_session_key;
-        let config = config.clone();
-        let started_at = play.started_at;
-        let track = track.clone();
-        if let Some(key) = lastfm_key {
-            tokio::spawn(async move {
-                if let Err(error) = scrobble_lastfm(&config, &key, &track, started_at).await {
-                    tracing::warn!("Last.fm scrobble failed: {}", error);
-                }
-            });
         }
     }
 

@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::config::Config;
-use crate::scrobble;
 use crate::ytm::{self, TrackMeta, YtmAlbum, YtmArtist, YtmState};
 use sqlx::SqlitePool;
 use std::collections::HashSet;
@@ -400,58 +399,6 @@ impl Provider for YtProvider {
 
         // Queue YT Music like/dislike via outbox
         crate::scrobble::queue_ytm_like(&self.db, user_id, &video_id, on)
-            .await
-            .map_err(|e| ProviderError::Internal(e.to_string()))?;
-
-        Ok(())
-    }
-
-    async fn report_play(&self, id: &str, user_id: &str, played_at: i64) -> ProviderResult<()> {
-        if !self.config.ytm_enabled {
-            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
-        }
-
-        let video_id = ytm::canonical_id(id)
-            .and_then(|canonical| ytm::video_id(&canonical).map(str::to_string))
-            .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT track ID: {}", id)))?;
-
-        // Ensure metadata exists
-        let meta = self.ensure_meta(&video_id, user_id).await?;
-
-        // Record in local plays table
-        let track_id = self.make_track_id(&video_id);
-        sqlx::query(
-            "INSERT INTO plays (user_id, track_id, started_at, ended_at, position_ms, duration_ms, completed, source)
-             VALUES (?, ?, ?, ?, 0, 0, 1, 'subsonic')"
-        )
-        .bind(user_id)
-        .bind(&track_id)
-        .bind(played_at)
-        .bind(played_at)
-        .execute(&self.db)
-        .await
-        .map_err(|e| ProviderError::Internal(e.to_string()))?;
-
-        // Queue YT Music history and ListenBrainz/Last.fm via outbox
-        crate::scrobble::queue_submission(
-            &self.db,
-            user_id,
-            &track_id,
-            &scrobble::TrackInfo {
-                artist: meta.artist,
-                title: meta.title,
-                album: meta.album,
-                duration_ms: meta.duration_ms,
-                mbid: None,
-            },
-            played_at,
-            None,
-        )
-        .await
-        .map_err(|e| ProviderError::Internal(e.to_string()))?;
-
-        // Also queue YT Music history update
-        crate::scrobble::queue_ytm_history(&self.db, user_id, &video_id, played_at)
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
