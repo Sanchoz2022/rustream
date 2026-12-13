@@ -1312,9 +1312,9 @@ pub fn track_json(
 /// всегда даёт один и тот же id.
 pub fn album_id_for(artist: &str, album: &str) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(artist.to_lowercase());
+    hasher.update(artist.trim().to_lowercase());
     hasher.update(b"\n");
-    hasher.update(album.to_lowercase());
+    hasher.update(album.trim().to_lowercase());
     format!("{ALBUM_PREFIX}{}", hex::encode(&hasher.finalize()[..5]))
 }
 
@@ -1573,11 +1573,14 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
     // дополняют каталог: иначе они пропали бы из списка после перехода на
     // таблицу ytm_albums. Счётчики из треков также заполняют пустые
     // track_count/duration_ms у ещё не обогащённых строк каталога.
+    // Группировка по lower(trim(…)): регистр и хвостовые пробелы в метаданных
+    // YT Music не должны давать два альбома с одним и тем же id.
     let groups: Vec<(String, String, i64, i64, i64, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT artist,
-                CASE WHEN album = '' THEN ? ELSE album END AS album_title,
+        "SELECT MIN(trim(artist)) AS artist,
+                CASE WHEN trim(album) = '' THEN ?1 ELSE MAX(trim(album)) END AS album_title,
                 COUNT(*), SUM(duration_ms), MIN(created_at), MAX(year), MAX(genre)
-         FROM ytm_tracks GROUP BY artist, album_title",
+         FROM ytm_tracks
+         GROUP BY lower(trim(artist)), lower(trim(album))",
     )
     .bind(NO_ALBUM)
     .fetch_all(db)
@@ -1653,7 +1656,29 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
             }
         }
     }
-    let mut albums = deduped;
+    // Второй проход — по id: даже если сравнение ключей что-то пропустило,
+    // два альбома с одним id в одном списке недопустимы. Заодно убираем
+    // пустые и ещё не обогащённые строки (songCount = 0).
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(deduped.len());
+    let mut unique_by_id: Vec<YtmAlbum> = Vec::with_capacity(deduped.len());
+    for album in deduped {
+        if album.album.trim().is_empty() || album.track_count <= 0 {
+            continue;
+        }
+        match by_id.get(&album.id) {
+            Some(&position) => {
+                let existing = &mut unique_by_id[position];
+                if album.track_count > existing.track_count {
+                    *existing = album;
+                }
+            }
+            None => {
+                by_id.insert(album.id.clone(), unique_by_id.len());
+                unique_by_id.push(album);
+            }
+        }
+    }
+    let mut albums = unique_by_id;
 
     albums.sort_by(|a, b| {
         a.album

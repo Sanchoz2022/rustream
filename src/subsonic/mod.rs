@@ -431,7 +431,7 @@ fn album_json(
     year: Option<i64>,
     created: i64,
 ) -> Value {
-    json!({
+    let mut album = json!({
         "id": id,
         "name": name,
         "artist": artist,
@@ -439,12 +439,17 @@ fn album_json(
         "coverArt": id,
         "songCount": song_count,
         "duration": duration,
-        "year": year,
         "created": chrono::DateTime::from_timestamp(created, 0)
             .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         "playCount": 0,
         "album": name
-    })
+    });
+    // Клиенты рисуют «null» рядом с названием, если год неизвестен: лучше
+    // опустить ключ совсем, чем отдавать пустое значение.
+    if let Some(year) = year {
+        album["year"] = json!(year);
+    }
+    album
 }
 
 pub(crate) fn song_json(
@@ -1063,6 +1068,9 @@ async fn get_song(
     let Some(id) = str_param(&params, "id") else {
         return fail(10, "Required parameter id is missing");
     };
+    // На входе принимаем и старый `yt:<videoId>`, и канонический `ytm-…`;
+    // наружу id всегда уходит каноническим.
+    let id = crate::ytm::canonical_id(&id).unwrap_or(id);
     let db = pool(&state).await;
 
     // Трек YouTube Music: метаданные из теневой БД, при необходимости —
@@ -3365,7 +3373,13 @@ async fn get_starred(
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
-    let song_ids = starred_track_ids(&db, &user.user_id).await;
+    // Звёзды, поставленные старым клиентом (`yt:<videoId>`), хранятся в
+    // таблице как есть; отдаём их под каноническим id.
+    let song_ids: Vec<String> = starred_track_ids(&db, &user.user_id)
+        .await
+        .into_iter()
+        .map(|id| crate::ytm::canonical_id(&id).unwrap_or(id))
+        .collect();
     let album_ids = starred_ids(&db, &user.user_id, "album").await;
 
     let mut songs = Vec::new();
@@ -3451,6 +3465,44 @@ async fn get_starred(
 
     let mut albums = Vec::new();
     for id in &album_ids {
+        // Звёзды альбомов YouTube Music лежат в каталоге теневой БД.
+        if id.starts_with(crate::ytm::ALBUM_PREFIX) {
+            let row: Option<(String, String, String, String, i64, i64, Option<i64>, i64)> =
+                sqlx::query_as(
+                    "SELECT a.album_id, a.title, a.artist, a.artist_id,
+                            CASE WHEN a.track_count = 0 THEN (
+                                SELECT COUNT(*) FROM ytm_tracks t
+                                WHERE lower(trim(t.artist)) = lower(trim(a.artist))
+                                  AND lower(trim(t.album)) = lower(trim(a.title))
+                            ) ELSE a.track_count END,
+                            CASE WHEN a.duration_ms = 0 THEN (
+                                SELECT COALESCE(SUM(t.duration_ms), 0) FROM ytm_tracks t
+                                WHERE lower(trim(t.artist)) = lower(trim(a.artist))
+                                  AND lower(trim(t.album)) = lower(trim(a.title))
+                            ) ELSE a.duration_ms END,
+                            a.year, a.created_at
+                     FROM ytm_albums a WHERE a.album_id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&db)
+                .await
+                .unwrap_or(None);
+            if let Some((album_id, title, artist, artist_id, count, duration_ms, year, created)) =
+                row
+            {
+                albums.push(album_json(
+                    &album_id,
+                    &title,
+                    &artist,
+                    &artist_id,
+                    count,
+                    duration_ms / 1000,
+                    year,
+                    created,
+                ));
+            }
+            continue;
+        }
         let row: Option<(String, String, String, String, i64, i64, Option<i64>, i64)> =
             sqlx::query_as(
                 "SELECT a.album_id, a.title, ar.name, a.artist_id, a.track_count, a.duration_ms,
@@ -4060,5 +4112,130 @@ mod tests {
         let ytm = ids_starting_with(&entries, "ytm-");
         assert_eq!(ytm, vec!["ytm-g100", "ytm-g101", "ytm-g102"]);
         assert_eq!(entries.len(), 23);
+    }
+
+    #[tokio::test]
+    async fn album_list_has_unique_ids_and_no_empty_or_trackless_ytm_albums() {
+        let (state, db) = test_app().await;
+        // Один и тот же альбом пришёл с разным регистром и хвостовым пробелом.
+        for (index, (artist, album)) in [("Psy", "Psy 6"), ("PSY", "PSY 6"), ("Psy ", "Psy 6 ")]
+            .iter()
+            .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO ytm_tracks
+                     (video_id, title, artist, album, duration_ms, created_at, last_used_at)
+                 VALUES (?, 'Gangnam Style', ?, ?, 253000, 1, 1)",
+            )
+            .bind(format!("psy-{index}"))
+            .bind(artist)
+            .bind(album)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        seed_ytm_album(&db, "ytm-empty", "   ", 0, "pop", 1).await;
+        seed_ytm_album(&db, "ytm-zero", "Zero", 0, "pop", 1).await;
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[("type", "alphabeticalByName"), ("size", "100")],
+        )
+        .await;
+        let entries = albums_of(&resp["subsonic-response"], "albumList2");
+        let mut ids = HashSet::new();
+        for (id, song_count, name) in &entries {
+            assert!(ids.insert(id.clone()), "дубль id {id}");
+            assert!(!name.trim().is_empty());
+            assert!(*song_count > 0, "{id}: {song_count}");
+        }
+        let psy = entries.iter().filter(|a| a.2 == "Psy 6").count();
+        assert_eq!(psy, 1, "{entries:#?}");
+        assert!(entries.iter().all(|a| a.0 != "ytm-empty"));
+        assert!(entries.iter().all(|a| a.0 != "ytm-zero"));
+    }
+
+    // --- canonical YTM ids at every entry point -------------------------------
+
+    fn test_user() -> AuthUser {
+        AuthUser {
+            user_id: "u1".to_string(),
+            username: "u1".to_string(),
+            display_name: None,
+            is_admin: false,
+        }
+    }
+
+    async fn seed_shadow_track(db: &sqlx::SqlitePool) {
+        sqlx::query(
+            "INSERT INTO ytm_tracks
+                 (video_id, title, artist, album, duration_ms, year, created_at, last_used_at)
+             VALUES ('9bZkp7q19f0', 'Gangnam Style', 'PSY', 'Psy 6', 253000, 2012, 1, 1)",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_song_accepts_legacy_and_canonical_ytm_ids() {
+        let (state, db) = test_app().await;
+        seed_shadow_track(&db).await;
+
+        for id in ["ytm-9bZkp7q19f0", "yt:9bZkp7q19f0"] {
+            let mut params = HashMap::new();
+            params.insert("id".to_string(), id.to_string());
+            let body = get_song(State(state.clone()), Extension(test_user()), Query(params)).await;
+            let song = &body.0["subsonic-response"]["song"];
+            assert_eq!(song["id"], "ytm-9bZkp7q19f0", "вход {id}");
+            assert_eq!(song["title"], "Gangnam Style");
+            assert_eq!(song["artist"], "PSY");
+            assert_eq!(song["albumId"], crate::ytm::album_id_for("PSY", "Psy 6"));
+        }
+    }
+
+    #[tokio::test]
+    async fn get_starred_resolves_old_ytm_ids_and_album_stars() {
+        let (state, db) = test_app().await;
+        seed_shadow_track(&db).await;
+        let album_id = crate::ytm::album_id_for("PSY", "Psy 6");
+        sqlx::query(
+            "INSERT INTO ytm_albums (album_id, title, artist, created_at, synced_at)
+             VALUES (?, 'Psy 6', 'PSY', 1, 1)",
+        )
+        .bind(&album_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        // Старый клиент поставил звезду под промежуточным id `yt:…`.
+        for (item, kind) in [("yt:9bZkp7q19f0", "track"), (album_id.as_str(), "album")] {
+            sqlx::query(
+                "INSERT INTO stars (user_id, item_id, item_type, created_at)
+                 VALUES ('u1', ?, ?, 0)",
+            )
+            .bind(item)
+            .bind(kind)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        let body = get_starred(State(state), Extension(test_user()), Query(HashMap::new())).await;
+        let starred = &body.0["subsonic-response"]["starred2"];
+        assert_eq!(starred["song"][0]["id"], "ytm-9bZkp7q19f0");
+        assert_eq!(starred["album"][0]["id"], album_id);
+        // Год неизвестен — ключа быть не должно, а не `null`.
+        assert!(starred["album"][0].get("year").is_none());
+        assert_eq!(starred["album"][0]["songCount"], 1);
+        assert_eq!(starred["album"][0]["duration"], 253);
+    }
+
+    #[test]
+    fn album_json_omits_unknown_year() {
+        let rounded = album_json("a", "A", "Artist", "ar", 3, 120, None, 0);
+        assert!(rounded.get("year").is_none());
+        let known = album_json("a", "A", "Artist", "ar", 3, 120, Some(1999), 0);
+        assert_eq!(known["year"], 1999);
     }
 }
