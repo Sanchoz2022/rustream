@@ -1507,7 +1507,8 @@ async fn get_album_list(
                     let sql = format!(
                         "SELECT album_id, title, artist, artist_id, track_count, duration_ms,
                                 year, created_at
-                         FROM ytm_albums WHERE {}
+                         FROM ytm_albums
+                         WHERE track_count > 0 AND trim(title) != '' AND {}
                          ORDER BY title COLLATE NOCASE LIMIT ?",
                         genre_in_clause("genre", variants)
                     );
@@ -3652,5 +3653,412 @@ mod tests {
         );
         let found: Vec<(String,)> = sqlx::query_as(&sql).fetch_all(&db).await.unwrap();
         assert_eq!(found, vec![("f".to_string(),)]);
+    }
+
+    // --- getAlbumList/getAlbumList2: size/offset/type scoping ------------------
+
+    use crate::providers::Hub;
+
+    type SharedState = Arc<RwLock<AppState>>;
+
+    async fn test_app() -> (SharedState, sqlx::SqlitePool) {
+        let pool = crate::db::test_pool().await;
+        let config = crate::config::Config::default();
+        let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
+        let hub = Hub::new(pool.clone(), ytm.clone(), config.clone());
+        let state = Arc::new(RwLock::new(AppState {
+            db: pool.clone(),
+            config,
+            ytm,
+            lb_refreshing: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            scan_state: Arc::new(crate::ScanState::default()),
+            hub: Arc::new(hub),
+        }));
+        (state, pool)
+    }
+
+    async fn seed_local_album(db: &sqlx::SqlitePool, idx: usize) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO artists (artist_id, name, created_at)
+             VALUES ('loc-artist', 'Local Artist', 0)",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO albums
+                (album_id, artist_id, title, year, genre, track_count, duration_ms, created_at)
+             VALUES (?, 'loc-artist', ?, 2020, 'Rock', 10, 300000, ?)",
+        )
+        .bind(format!("loc-{idx:03}"))
+        .bind(format!("Local Album {idx:03}"))
+        .bind(1000 + idx as i64)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_ytm_album(
+        db: &sqlx::SqlitePool,
+        id: &str,
+        title: &str,
+        track_count: i64,
+        genre: &str,
+        created_at: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO ytm_albums
+                (album_id, browse_id, title, artist, artist_id, year, genre, track_count,
+                 duration_ms, thumbnail, created_at, synced_at)
+             VALUES (?, '', ?, 'YTM Artist', 'ytm', 2021, ?, ?, 200000, '', ?, ?)",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(genre)
+        .bind(track_count)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn list_albums(state: &SharedState, path: &str, params: &[(&str, &str)]) -> Value {
+        let uri: Uri = format!("http://test{path}").parse().unwrap();
+        let query: HashMap<String, String> = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let user = AuthUser {
+            user_id: "u1".to_string(),
+            username: "tester".to_string(),
+            display_name: None,
+            is_admin: true,
+        };
+        get_album_list(State(state.clone()), Extension(user), uri, Query(query))
+            .await
+            .0
+    }
+
+    fn albums_of(body: &Value, key: &str) -> Vec<(String, i64, String)> {
+        body.get(key)
+            .and_then(|list| list.get("album"))
+            .and_then(|albums| albums.as_array())
+            .map(|albums| {
+                albums
+                    .iter()
+                    .map(|a| {
+                        (
+                            a["id"].as_str().unwrap_or_default().to_string(),
+                            a["songCount"].as_i64().unwrap_or_default(),
+                            a["name"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn ids_starting_with(entries: &[(String, i64, String)], prefix: &str) -> Vec<String> {
+        entries
+            .iter()
+            .filter(|(id, _, _)| id.starts_with(prefix))
+            .map(|(id, _, _)| id.clone())
+            .collect()
+    }
+
+    /// The reported bug: `type=random` on page 0 used to append the whole YTM
+    /// virtual catalog (~14k albums, multi-MB response), and the body carried
+    /// both `albumList` and `albumList2` keys.
+    #[tokio::test]
+    async fn album_list2_random_returns_only_the_local_page() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        for i in 0..40 {
+            seed_ytm_album(
+                &pool,
+                &format!("ytm-{i:03}"),
+                &format!("YTM Album {i:03}"),
+                5,
+                "rock",
+                5000 + i as i64,
+            )
+            .await;
+        }
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[("type", "random"), ("size", "20")],
+        )
+        .await;
+        let body = &resp["subsonic-response"];
+        assert_eq!(body["status"].as_str(), Some("ok"));
+
+        let entries = albums_of(body, "albumList2");
+        assert!(entries.len() <= 20, "random page exceeded size");
+        assert!(
+            ids_starting_with(&entries, "ytm-").is_empty(),
+            "random must not mix YTM albums"
+        );
+        assert_eq!(entries.len(), 20);
+
+        assert!(body.get("albumList2").is_some());
+        assert!(body.get("albumList").is_none());
+    }
+
+    #[tokio::test]
+    async fn album_list2_first_page_mixes_at_most_size_valid_ytm_albums() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        // Broken rows go first: without the track-count/title filter the
+        // handler would have picked them into the first `size` YTM slots.
+        seed_ytm_album(&pool, "ytm-broken-0", "!Broken Trackless", 0, "rock", 4000).await;
+        seed_ytm_album(&pool, "ytm-broken-1", "", 3, "rock", 4001).await;
+        for i in 0..35 {
+            seed_ytm_album(
+                &pool,
+                &format!("ytm-{i:03}"),
+                &format!("YTM Album {i:03}"),
+                5,
+                "rock",
+                5000 + i as i64,
+            )
+            .await;
+        }
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[("type", "alphabeticalByName"), ("size", "20")],
+        )
+        .await;
+        let entries = albums_of(&resp["subsonic-response"], "albumList2");
+        // A merged page holds at most `size` local + `size` YTM albums.
+        assert!(entries.len() <= 40);
+        assert_eq!(entries.len(), 40);
+
+        let ytm = ids_starting_with(&entries, "ytm-");
+        assert_eq!(ytm.len(), 20);
+        for (id, song_count, name) in &entries {
+            assert!(*song_count > 0, "trackless album leaked: {id}");
+            assert!(!name.trim().is_empty(), "unnamed album leaked: {id}");
+        }
+        assert!(!ytm.contains(&"ytm-broken-0".to_string()));
+        assert!(!ytm.contains(&"ytm-broken-1".to_string()));
+        assert_eq!(&ytm[0], "ytm-000");
+        assert_eq!(&ytm[19], "ytm-019");
+    }
+
+    #[tokio::test]
+    async fn album_list2_newest_mixes_ytm_within_two_sizes() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        seed_ytm_album(&pool, "ytm-broken-0", "!Broken Trackless", 0, "rock", 4000).await;
+        for i in 0..35 {
+            seed_ytm_album(
+                &pool,
+                &format!("ytm-{i:03}"),
+                &format!("YTM Album {i:03}"),
+                5,
+                "rock",
+                5000 + i as i64,
+            )
+            .await;
+        }
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[("type", "newest"), ("size", "10")],
+        )
+        .await;
+        let entries = albums_of(&resp["subsonic-response"], "albumList2");
+        assert!(entries.len() <= 20);
+        assert_eq!(entries.len(), 20);
+        let ytm = ids_starting_with(&entries, "ytm-");
+        assert_eq!(ytm.len(), 10);
+        for (i, id) in ytm.iter().enumerate() {
+            assert_eq!(id, &format!("ytm-{i:03}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn album_list2_offset_pages_do_not_mix_ytm() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        for i in 0..40 {
+            seed_ytm_album(
+                &pool,
+                &format!("ytm-{i:03}"),
+                &format!("YTM Album {i:03}"),
+                5,
+                "rock",
+                5000 + i as i64,
+            )
+            .await;
+        }
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[
+                ("type", "alphabeticalByName"),
+                ("size", "20"),
+                ("offset", "10"),
+            ],
+        )
+        .await;
+        let entries = albums_of(&resp["subsonic-response"], "albumList2");
+        assert!(entries.len() <= 40);
+        assert!(
+            ids_starting_with(&entries, "ytm-").is_empty(),
+            "YTM albums must not repeat on offset pages"
+        );
+        assert_eq!(entries.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn album_list2_by_year_does_not_mix_ytm() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        for i in 0..40 {
+            seed_ytm_album(
+                &pool,
+                &format!("ytm-{i:03}"),
+                &format!("YTM Album {i:03}"),
+                5,
+                "rock",
+                5000 + i as i64,
+            )
+            .await;
+        }
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[
+                ("type", "byYear"),
+                ("size", "20"),
+                ("fromYear", "1900"),
+                ("toYear", "2030"),
+            ],
+        )
+        .await;
+        let entries = albums_of(&resp["subsonic-response"], "albumList2");
+        assert!(entries.len() <= 20);
+        assert!(
+            ids_starting_with(&entries, "ytm-").is_empty(),
+            "byYear must not mix YTM albums"
+        );
+        assert_eq!(entries.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn album_list_response_key_follows_the_method() {
+        let (state, pool) = test_app().await;
+        for i in 0..6 {
+            seed_local_album(&pool, i).await;
+        }
+        let params: &[(&str, &str)] = &[("type", "random"), ("size", "5")];
+
+        let v2 = list_albums(&state, "/rest/getAlbumList2.view", params).await["subsonic-response"]
+            .clone();
+        assert!(v2.get("albumList2").is_some());
+        assert!(v2.get("albumList").is_none());
+
+        let v1 = list_albums(&state, "/rest/getAlbumList.view", params).await["subsonic-response"]
+            .clone();
+        assert!(v1.get("albumList").is_some());
+        assert!(v1.get("albumList2").is_none());
+    }
+
+    #[tokio::test]
+    async fn album_list_stays_within_two_sizes_for_every_type() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        for i in 0..40 {
+            seed_ytm_album(
+                &pool,
+                &format!("ytm-{i:03}"),
+                &format!("YTM Album {i:03}"),
+                5,
+                "rock",
+                5000 + i as i64,
+            )
+            .await;
+        }
+
+        for kind in [
+            "alphabeticalByName",
+            "newest",
+            "random",
+            "byYear",
+            "recent",
+            "alphabeticalByArtist",
+        ] {
+            let resp = list_albums(
+                &state,
+                "/rest/getAlbumList2.view",
+                &[("type", kind), ("size", "5")],
+            )
+            .await;
+            let entries = albums_of(&resp["subsonic-response"], "albumList2");
+            assert!(
+                entries.len() <= 10,
+                "{kind}: {} entries exceed 2 * size",
+                entries.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn album_list2_genre_merge_excludes_trackless_and_unnamed_ytm() {
+        let (state, pool) = test_app().await;
+        for i in 0..30 {
+            seed_local_album(&pool, i).await;
+        }
+        seed_ytm_album(&pool, "ytm-gbroken-0", "!Genre Trackless", 0, "rock", 4100).await;
+        seed_ytm_album(&pool, "ytm-gbroken-1", "", 2, "rock", 4101).await;
+        for (i, id) in ["ytm-g100", "ytm-g101", "ytm-g102"].iter().enumerate() {
+            seed_ytm_album(
+                &pool,
+                id,
+                &format!("YTM Rock {i}"),
+                7,
+                "rock",
+                5200 + i as i64,
+            )
+            .await;
+        }
+        seed_ytm_album(&pool, "ytm-g200", "YTM Jazz", 7, "jazz", 5300).await;
+
+        let resp = list_albums(
+            &state,
+            "/rest/getAlbumList2.view",
+            &[
+                ("type", "alphabeticalByName"),
+                ("genre", "rock"),
+                ("size", "20"),
+            ],
+        )
+        .await;
+        let entries = albums_of(&resp["subsonic-response"], "albumList2");
+        assert!(entries.len() <= 40);
+        let ytm = ids_starting_with(&entries, "ytm-");
+        assert_eq!(ytm, vec!["ytm-g100", "ytm-g101", "ytm-g102"]);
+        assert_eq!(entries.len(), 23);
     }
 }
