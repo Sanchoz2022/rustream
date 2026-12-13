@@ -1715,6 +1715,7 @@ async fn get_random_songs(
 async fn get_similar_songs(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
+    uri: Uri,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let Some(id) = str_param(&params, "id") else {
@@ -1726,6 +1727,22 @@ async fn get_similar_songs(
         (state.config.clone(), state.ytm.clone())
     };
     let count = int_param(&params, "count", 25).clamp(1, 100) as usize;
+
+    // Один обработчик на оба метода: getSimilarSongs (v1) и getSimilarSongs2
+    // ждут разные корневые элементы — определяется по пути запроса.
+    let root = if uri.path().contains("getSimilarSongs2") {
+        "similarSongs2"
+    } else {
+        "similarSongs"
+    };
+    let similar = |songs: Vec<Value>| ok(json!({ (root): { "song": songs } }));
+
+    // Сначала персональная волна: библиотека того же артиста/жанра +
+    // ListenBrainz + радио YouTube Music, с дедупом и кулдауном артиста.
+    let mixed = crate::live::similar_to(&db, &user.user_id, &id, count, Some(&state)).await;
+    if !mixed.is_empty() {
+        return similar(mixed);
+    }
 
     // Сид-артист: для трека YouTube — из теневой БД (с live-fallback),
     // для локального трека — из фонотеки.
@@ -1753,12 +1770,7 @@ async fn get_similar_songs(
         {
             let (entries, _duration) = render_track_entries(&db, &user.user_id, &track_ids).await;
             if !entries.is_empty() {
-                // Один обработчик на оба метода: getSimilarSongs (v1) и
-                // getSimilarSongs2 ждут разные корневые элементы.
-                return ok(json!({
-                    "similarSongs": { "song": entries.clone() },
-                    "similarSongs2": { "song": entries }
-                }));
+                return similar(entries);
             }
         }
     }
@@ -1782,12 +1794,7 @@ async fn get_similar_songs(
                         .filter(|track| !disliked.contains(track["id"].as_str().unwrap_or("")))
                         .take(count)
                         .collect();
-                    // Один обработчик на оба метода: getSimilarSongs (v1) и
-                    // getSimilarSongs2 ждут разные корневые элементы.
-                    return ok(json!({
-                        "similarSongs": { "song": songs.clone() },
-                        "similarSongs2": { "song": songs }
-                    }));
+                    return similar(songs);
                 }
                 Err(error) => {
                     tracing::warn!("YouTube Music radio failed for {video_id}: {error:#}");

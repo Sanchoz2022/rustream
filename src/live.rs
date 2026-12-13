@@ -1036,6 +1036,198 @@ async fn listenbrainz_source(
     out
 }
 
+const SIMILAR_LIBRARY_SHARE: f64 = 0.4;
+const SIMILAR_RADIO_SHARE: f64 = 0.3;
+const SIMILAR_LB_SHARE: f64 = 0.3;
+
+/// Кандидат YouTube Music из строки теневой БД.
+fn ytm_candidate_from_row(
+    row: (String, String, String, String, i64),
+    starred: &HashSet<String>,
+    ranking: &Ranking,
+    now: i64,
+) -> Candidate {
+    let (video_id, title, artist, album, duration_ms) = row;
+    let id = format!("{}{video_id}", crate::ytm::ID_PREFIX);
+    let is_starred = starred.contains(&id);
+    let mut score: f64 = rand::random::<f64>() * (ranking.jitter + 0.6) + 0.6;
+    if is_starred {
+        score += ranking.star;
+    }
+    Candidate {
+        id: id.clone(),
+        artist_key: artist_key(&artist),
+        track_key: track_key(&artist, &title),
+        genre: None,
+        score,
+        payload: Payload::Ytm(ytm_track_json(
+            &video_id,
+            &title,
+            &artist,
+            &album,
+            duration_ms,
+            is_starred,
+            now,
+            None,
+            None,
+            None,
+        )),
+    }
+}
+
+/// Артист сида: локальная фонотека или теневая БД YouTube Music (с
+/// live-догрузкой метаданных, когда `app` передан).
+async fn seed_artist_name(
+    db: &SqlitePool,
+    user_id: &str,
+    seed_id: &str,
+    app: Option<&Arc<RwLock<crate::AppState>>>,
+) -> Option<String> {
+    if let Some(video_id) = crate::ytm::video_id(seed_id) {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT artist FROM ytm_tracks WHERE video_id = ?")
+                .bind(video_id)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten();
+        if let Some((artist,)) = row {
+            return Some(artist);
+        }
+        let app = app?;
+        let ytm = app.read().await.ytm.clone();
+        return crate::ytm::ensure_meta(&ytm, db, user_id, video_id)
+            .await
+            .ok()
+            .map(|meta| meta.artist);
+    }
+    sqlx::query_as::<_, (String,)>(
+        "SELECT ar.name FROM tracks t JOIN artists ar ON ar.artist_id = t.artist_id
+         WHERE t.track_id = ?",
+    )
+    .bind(seed_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .map(|(name,)| name)
+}
+
+/// Похожие на сид треки из трёх источников: библиотека того же артиста или
+/// жанра, ListenBrainz по сид-артисту и радио YouTube Music (только для
+/// YTM-сида). Пустой источник отдаёт свою долю остальным.
+pub async fn similar_to(
+    db: &SqlitePool,
+    user_id: &str,
+    seed_id: &str,
+    count: usize,
+    app: Option<&Arc<RwLock<crate::AppState>>>,
+) -> Vec<Value> {
+    let count = count.clamp(1, 100);
+    let now = chrono::Utc::now().timestamp();
+    let starred = starred_set(db, user_id).await;
+    let disliked = disliked_set(db, user_id).await;
+    let profile = load_profile(db, user_id).await;
+    let genres = local_genres(db).await;
+    let ranking = Ranking::default();
+
+    let Some(seed_artist) = seed_artist_name(db, user_id, seed_id, app).await else {
+        return Vec::new();
+    };
+    let seed_key = artist_key(&seed_artist);
+    let seed_genre = genres.get(seed_id).cloned();
+
+    // Библиотека: тот же артист (регистр и «feat.» не мешают) или тот же жанр.
+    let mut library: Vec<Candidate> =
+        local_candidates(db, &profile, &starred, &disliked, &genres, &ranking, now).await;
+    library.retain(|candidate| {
+        candidate.id != seed_id
+            && (candidate.artist_key == seed_key
+                || (seed_genre.is_some() && candidate.genre == seed_genre))
+    });
+
+    // YTM того же артиста — прямой выборкой: профиль мог не знать артиста.
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT video_id, title, artist, album, duration_ms FROM ytm_tracks
+         WHERE artist = ? ORDER BY last_used_at DESC LIMIT ?",
+    )
+    .bind(&seed_artist)
+    .bind(count as i64 * 4)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    for row in rows {
+        let candidate = ytm_candidate_from_row(row, &starred, &ranking, now);
+        if candidate.id != seed_id
+            && candidate.artist_key == seed_key
+            && !disliked.contains(&candidate.id)
+            && !library
+                .iter()
+                .any(|existing| existing.track_key == candidate.track_key)
+        {
+            library.push(candidate);
+        }
+    }
+
+    let mut listenbrainz = Vec::new();
+    if let Some(app) = app {
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            crate::lb::similar_by_seed(app, db, user_id, &seed_artist, count * 2),
+        )
+        .await
+        {
+            Ok(Some(ids)) => {
+                for id in ids {
+                    if let Some(candidate) = candidate_by_id(db, &id, &starred, &ranking, now).await
+                    {
+                        if candidate.id != seed_id && !disliked.contains(&candidate.id) {
+                            listenbrainz.push(candidate);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => tracing::warn!("listenbrainz similar timed out for {seed_artist}"),
+        }
+    }
+
+    let mut ytm_radio = Vec::new();
+    if let (Some(app), Some(video_id)) = (app, crate::ytm::video_id(seed_id)) {
+        let ytm = app.read().await.ytm.clone();
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            crate::ytm::radio(&ytm, db, user_id, video_id, count * 2),
+        )
+        .await
+        {
+            Ok(Ok(tracks)) => ytm_radio.extend(
+                tracks
+                    .into_iter()
+                    .filter_map(|track| candidate_from_value(track, &starred, &ranking))
+                    .filter(|candidate| {
+                        candidate.id != seed_id && !disliked.contains(&candidate.id)
+                    }),
+            ),
+            Ok(Err(error)) => {
+                tracing::warn!("similar radio for {video_id} unavailable: {error:#}");
+            }
+            Err(_) => tracing::warn!("similar radio for {video_id} timed out"),
+        }
+    }
+
+    let ordered = rotate_weighted(vec![
+        (library, SIMILAR_LIBRARY_SHARE),
+        (ytm_radio, SIMILAR_RADIO_SHARE),
+        (listenbrainz, SIMILAR_LB_SHARE),
+    ]);
+    let picked = select_tracks(ordered, count, &Selection::default(), &profile.recent);
+    picked
+        .into_iter()
+        .map(|candidate| candidate.into_json(&starred))
+        .collect()
+}
+
 /// Персональная волна: профиль по всем прослушиваниям, кулдаун артиста и
 /// дедупликация по «артист+название», вероятностная ротация локальной
 /// библиотеки и YouTube Music.
@@ -2476,5 +2668,60 @@ mod tests {
             &starred,
             now
         ));
+    }
+
+    #[tokio::test]
+    async fn similar_to_excludes_the_seed_track() {
+        let db = crate::db::test_pool().await;
+        seed_artist(&db, "a1", "Alpha", 6).await;
+        seed_artist(&db, "a2", "Beta", 4).await;
+
+        let songs = similar_to(&db, "u", "a10", 4, None).await;
+        assert!(!songs.is_empty());
+        for song in &songs {
+            assert_ne!(song["id"].as_str(), Some("a10"), "сид вернулся: {song}");
+            assert_eq!(
+                artist_key(song["artist"].as_str().unwrap_or_default()),
+                "alpha",
+                "чужой артист в похожих: {song}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn similar_to_mixes_the_same_artist_from_both_catalogues() {
+        let db = crate::db::test_pool().await;
+        seed_artist(&db, "a1", "Alpha", 6).await;
+        for index in 0..4 {
+            sqlx::query(
+                "INSERT INTO ytm_tracks
+                     (video_id, title, artist, album, duration_ms, thumbnail, created_at, last_used_at)
+                 VALUES (?1, ?2, 'Alpha', 'YT album', 200000, '', 0, ?3)",
+            )
+            .bind(format!("vid{index}"))
+            .bind(format!("YT Alpha {index}"))
+            .bind(index)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        let songs = similar_to(&db, "u", "a10", 8, None).await;
+        assert!(songs.iter().any(|song| song["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(crate::ytm::ID_PREFIX))));
+        assert!(songs.iter().any(|song| song["id"]
+            .as_str()
+            .is_some_and(|id| !id.starts_with(crate::ytm::ID_PREFIX))));
+        assert!(songs.len() <= 8);
+    }
+
+    #[test]
+    fn similar_to_plan_keeps_the_documented_shares() {
+        let total = SIMILAR_LIBRARY_SHARE + SIMILAR_RADIO_SHARE + SIMILAR_LB_SHARE;
+        assert!((total - 1.0).abs() < 1e-9);
+        assert!((SIMILAR_LIBRARY_SHARE - 0.4).abs() < 1e-9);
+        assert!((SIMILAR_RADIO_SHARE - 0.3).abs() < 1e-9);
+        assert!((SIMILAR_LB_SHARE - 0.3).abs() < 1e-9);
     }
 }
