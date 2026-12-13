@@ -268,6 +268,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
         CREATE INDEX IF NOT EXISTS idx_plays_user_started ON plays(user_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_plays_track ON plays(track_id);
+        CREATE INDEX IF NOT EXISTS idx_plays_user_track ON plays(user_id, track_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_dislikes_user ON dislikes(user_id, item_type);
 
         CREATE TABLE IF NOT EXISTS player_state (
