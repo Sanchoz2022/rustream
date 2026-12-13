@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::RwLock;
 
 use crate::subsonic::song_json;
 use crate::ytm::track_json as ytm_track_json;
@@ -634,6 +638,362 @@ fn rotate_sources(local: Vec<Candidate>, ytm: Vec<Candidate>, share: f64) -> Vec
     ordered
 }
 
+/// Доли источников в волне. Недоступный источник не ломает выдачу: его доля
+/// при каждом броске уходит тем, у кого есть материал.
+#[derive(Debug, Clone)]
+pub struct SourcePlan {
+    pub library: f64,
+    pub forgotten: f64,
+    pub ytm_radio: f64,
+    pub listenbrainz: f64,
+    pub explore: f64,
+}
+
+impl SourcePlan {
+    fn for_mode(mode: Mode) -> Self {
+        match mode {
+            Mode::Familiar => Self {
+                library: 0.5,
+                forgotten: 0.2,
+                ytm_radio: 0.1,
+                listenbrainz: 0.1,
+                explore: 0.1,
+            },
+            Mode::Mixed => Self {
+                library: 0.35,
+                forgotten: 0.15,
+                ytm_radio: 0.2,
+                listenbrainz: 0.15,
+                explore: 0.15,
+            },
+            Mode::Discover => Self {
+                library: 0.1,
+                forgotten: 0.05,
+                ytm_radio: 0.3,
+                listenbrainz: 0.25,
+                explore: 0.3,
+            },
+            Mode::Popular => Self {
+                library: 0.3,
+                forgotten: 0.1,
+                ytm_radio: 0.3,
+                listenbrainz: 0.2,
+                explore: 0.1,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct SourcePool {
+    library: Vec<Candidate>,
+    forgotten: Vec<Candidate>,
+    ytm_radio: Vec<Candidate>,
+    listenbrainz: Vec<Candidate>,
+    explore: Vec<Candidate>,
+}
+
+impl SourcePool {
+    fn weighted(self, plan: &SourcePlan) -> Vec<(Vec<Candidate>, f64)> {
+        vec![
+            (self.library, plan.library),
+            (self.forgotten, plan.forgotten),
+            (self.ytm_radio, plan.ytm_radio),
+            (self.listenbrainz, plan.listenbrainz),
+            (self.explore, plan.explore),
+        ]
+    }
+
+    fn lists(&mut self) -> [&mut Vec<Candidate>; 5] {
+        [
+            &mut self.library,
+            &mut self.forgotten,
+            &mut self.ytm_radio,
+            &mut self.listenbrainz,
+            &mut self.explore,
+        ]
+    }
+
+    fn truncate(&mut self, limit: usize) {
+        for list in self.lists() {
+            list.truncate(limit);
+        }
+    }
+
+    fn dedupe(&mut self) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for list in self.lists() {
+            list.retain(|candidate| seen.insert(candidate.track_key.clone()));
+        }
+    }
+}
+
+/// Взвешенная ротация по долям: пустой источник просто выпадает из броска.
+fn rotate_weighted(sources: Vec<(Vec<Candidate>, f64)>) -> Vec<Candidate> {
+    let mut queues: Vec<(VecDeque<Candidate>, f64)> = sources
+        .into_iter()
+        .map(|(list, share)| (VecDeque::from(list), share.max(0.0)))
+        .collect();
+    let mut ordered = Vec::new();
+    loop {
+        let total: f64 = queues
+            .iter()
+            .filter(|(queue, _)| !queue.is_empty())
+            .map(|(_, share)| *share)
+            .sum();
+        if total <= 0.0 {
+            let Some((queue, _)) = queues.iter_mut().find(|(queue, _)| !queue.is_empty()) else {
+                break;
+            };
+            if let Some(candidate) = queue.pop_front() {
+                ordered.push(candidate);
+            }
+            continue;
+        }
+        let mut roll = rand::random::<f64>() * total;
+        let mut chosen = None;
+        for (index, (queue, share)) in queues.iter().enumerate() {
+            if queue.is_empty() {
+                continue;
+            }
+            chosen = Some(index);
+            if roll <= *share {
+                break;
+            }
+            roll -= *share;
+        }
+        let Some(index) = chosen else {
+            break;
+        };
+        if let Some(candidate) = queues[index].0.pop_front() {
+            ordered.push(candidate);
+        }
+    }
+    ordered
+}
+
+/// «Забытое любимое»: часто слушали или отметили, но не включали ≥60 дней.
+fn is_forgotten(
+    candidate: &Candidate,
+    profile: &Profile,
+    starred: &HashSet<String>,
+    now: i64,
+) -> bool {
+    let signal = profile.tracks.get(&candidate.id);
+    let often = signal.map(|signal| signal.plays >= 3).unwrap_or(false);
+    let quiet = signal
+        .map(|signal| now - signal.last_played >= 60 * 86_400)
+        .unwrap_or(true);
+    (often || starred.contains(&candidate.id)) && quiet
+}
+
+fn split_sources(
+    local: Vec<Candidate>,
+    ytm: Vec<Candidate>,
+    profile: &Profile,
+    starred: &HashSet<String>,
+    now: i64,
+) -> SourcePool {
+    let mut ranked: Vec<(String, f64)> = profile
+        .artists
+        .iter()
+        .map(|(key, signal)| (key.clone(), raw_artist_weight(signal, now)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let familiar: HashSet<String> = ranked.into_iter().take(20).map(|(key, _)| key).collect();
+
+    let mut pool = SourcePool::default();
+    for candidate in local.into_iter().chain(ytm) {
+        if is_forgotten(&candidate, profile, starred, now) {
+            pool.forgotten.push(candidate);
+        } else if familiar.contains(&candidate.artist_key) {
+            pool.library.push(candidate);
+        } else {
+            pool.explore.push(candidate);
+        }
+    }
+    pool
+}
+
+fn candidate_from_value(
+    track: Value,
+    starred: &HashSet<String>,
+    ranking: &Ranking,
+) -> Option<Candidate> {
+    let id = track.get("id")?.as_str()?.to_string();
+    let title = track.get("title")?.as_str()?.to_string();
+    let artist = track.get("artist")?.as_str()?.to_string();
+    let mut score = rand::random::<f64>() * ranking.jitter + 0.6;
+    if starred.contains(&id) {
+        score += ranking.star;
+    }
+    Some(Candidate {
+        id,
+        artist_key: artist_key(&artist),
+        track_key: track_key(&artist, &title),
+        genre: None,
+        score,
+        payload: Payload::Ytm(track),
+    })
+}
+
+async fn candidate_by_id(
+    db: &SqlitePool,
+    id: &str,
+    starred: &HashSet<String>,
+    ranking: &Ranking,
+    now: i64,
+) -> Option<Candidate> {
+    if let Some(video_id) = id.strip_prefix(crate::ytm::ID_PREFIX) {
+        let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT video_id, title, artist, album, duration_ms FROM ytm_tracks WHERE video_id = ?",
+        )
+        .bind(video_id)
+        .fetch_optional(db)
+        .await
+        .ok()?;
+        let (video_id, title, artist, album, duration_ms) = row?;
+        let mut score = rand::random::<f64>() * ranking.jitter;
+        if starred.contains(id) {
+            score += ranking.star;
+        }
+        return Some(Candidate {
+            id: id.to_string(),
+            artist_key: artist_key(&artist),
+            track_key: track_key(&artist, &title),
+            genre: None,
+            score,
+            payload: Payload::Ytm(ytm_track_json(
+                &video_id,
+                &title,
+                &artist,
+                &album,
+                duration_ms,
+                starred.contains(id),
+                now,
+                None,
+                None,
+                None,
+            )),
+        });
+    }
+
+    let row: Option<SongRow> = sqlx::query_as(&format!("{SONG_SELECT} WHERE t.track_id = ?"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()?;
+    let row = row?;
+    let mut score = rand::random::<f64>() * ranking.jitter;
+    if starred.contains(id) {
+        score += ranking.star;
+    }
+    Some(Candidate {
+        id: row.0.clone(),
+        artist_key: artist_key(&row.11),
+        track_key: track_key(&row.11, &row.1),
+        genre: None,
+        score,
+        payload: Payload::Local(Box::new(row)),
+    })
+}
+
+/// Радио YouTube Music от недавно дослушанных треков. Сеть может не ответить —
+/// тогда источник молча выпадает, а его доля уходит остальным.
+async fn radio_source(
+    app: &Arc<RwLock<crate::AppState>>,
+    db: &SqlitePool,
+    user_id: &str,
+    starred: &HashSet<String>,
+    ranking: &Ranking,
+) -> Vec<Candidate> {
+    let seeds: Vec<(String,)> = sqlx::query_as(
+        "SELECT track_id FROM plays
+         WHERE user_id = ? AND completed = 1 AND track_id LIKE ?
+         ORDER BY started_at DESC LIMIT 5",
+    )
+    .bind(user_id)
+    .bind(format!("{}%", crate::ytm::ID_PREFIX))
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+
+    let ytm = app.read().await.ytm.clone();
+    let mut out = Vec::new();
+    for (track_id,) in seeds.iter().take(2) {
+        let Some(video_id) = track_id.strip_prefix(crate::ytm::ID_PREFIX) else {
+            continue;
+        };
+        let radio = tokio::time::timeout(
+            Duration::from_secs(6),
+            crate::ytm::radio(ytm.as_ref(), db, user_id, video_id, 12),
+        )
+        .await;
+        match radio {
+            Ok(Ok(tracks)) => out.extend(
+                tracks
+                    .into_iter()
+                    .filter_map(|track| candidate_from_value(track, starred, ranking)),
+            ),
+            Ok(Err(error)) => {
+                tracing::warn!("live radio for {video_id} unavailable: {error:#}");
+            }
+            Err(_) => {
+                tracing::warn!("live radio for {video_id} timed out");
+            }
+        }
+    }
+    out
+}
+
+fn top_profile_artist(profile: &Profile, now: i64) -> Option<String> {
+    profile
+        .artists
+        .iter()
+        .max_by(|a, b| {
+            raw_artist_weight(a.1, now)
+                .partial_cmp(&raw_artist_weight(b.1, now))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(key, _)| key.clone())
+}
+
+/// Похожие треки ListenBrainz от любимого артиста профиля. Без токена или при
+/// ошибке сети источник просто отсутствует.
+async fn listenbrainz_source(
+    app: &Arc<RwLock<crate::AppState>>,
+    db: &SqlitePool,
+    user_id: &str,
+    profile: &Profile,
+    starred: &HashSet<String>,
+    ranking: &Ranking,
+    now: i64,
+) -> Vec<Candidate> {
+    let Some(seed) = top_profile_artist(profile, now) else {
+        return Vec::new();
+    };
+    let similar = tokio::time::timeout(
+        Duration::from_secs(6),
+        crate::lb::similar_by_seed(app, db, user_id, &seed, 10),
+    )
+    .await;
+    let ids = match similar {
+        Ok(Some(ids)) => ids,
+        Ok(None) => return Vec::new(),
+        Err(_) => {
+            tracing::warn!("listenbrainz radio timed out for {seed}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(candidate) = candidate_by_id(db, &id, starred, ranking, now).await {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// Персональная волна: профиль по всем прослушиваниям, кулдаун артиста и
 /// дедупликация по «артист+название», вероятностная ротация локальной
 /// библиотеки и YouTube Music.
@@ -694,22 +1054,18 @@ impl Mode {
     fn rules(self) -> ModeRules {
         match self {
             Self::Familiar => ModeRules {
-                ytm_share: 0.1,
                 profile_weight: 1.4,
                 discover: false,
             },
             Self::Mixed => ModeRules {
-                ytm_share: YTM_SHARE,
                 profile_weight: 1.0,
                 discover: false,
             },
             Self::Discover => ModeRules {
-                ytm_share: 0.5,
                 profile_weight: 0.4,
                 discover: true,
             },
             Self::Popular => ModeRules {
-                ytm_share: 0.3,
                 profile_weight: 1.1,
                 discover: false,
             },
@@ -718,7 +1074,6 @@ impl Mode {
 }
 
 struct ModeRules {
-    ytm_share: f64,
     profile_weight: f64,
     discover: bool,
 }
@@ -1061,7 +1416,8 @@ fn rank_session(
 async fn session_candidates(
     db: &SqlitePool,
     session: &LiveSession,
-) -> (Vec<Candidate>, Vec<Candidate>, HashSet<String>) {
+    app: Option<&Arc<RwLock<crate::AppState>>>,
+) -> (SourcePool, HashSet<String>) {
     let now = chrono::Utc::now().timestamp();
     let ranking = Ranking::default();
     let rules = session.mode.rules();
@@ -1104,7 +1460,33 @@ async fn session_candidates(
         &seen,
         seed.as_deref(),
     );
-    (local, ytm, starred)
+
+    let mut pool = split_sources(local, ytm, &profile, &starred, now);
+    if let Some(app) = app {
+        let mut radio = radio_source(app, db, &session.user_id, &starred, &ranking).await;
+        let mut similar =
+            listenbrainz_source(app, db, &session.user_id, &profile, &starred, &ranking, now).await;
+        rank_session(
+            &mut radio,
+            &session.state,
+            &ranking,
+            &rules,
+            &seen,
+            seed.as_deref(),
+        );
+        rank_session(
+            &mut similar,
+            &session.state,
+            &ranking,
+            &rules,
+            &seen,
+            seed.as_deref(),
+        );
+        pool.ytm_radio = radio;
+        pool.listenbrainz = similar;
+    }
+    pool.dedupe();
+    (pool, starred)
 }
 
 /// Артист сида: волна от трека или от исполнителя остаётся к нему привязанной,
@@ -1124,6 +1506,7 @@ pub async fn create_session(
     mode: Mode,
     seed_type: Option<&str>,
     seed_id: Option<&str>,
+    app: Option<&Arc<RwLock<crate::AppState>>>,
 ) -> Result<(String, Vec<Value>)> {
     let session_id = format!("{:032x}", rand::random::<u128>());
     let created_at = chrono::Utc::now().timestamp();
@@ -1157,7 +1540,7 @@ pub async fn create_session(
     .execute(db)
     .await?;
 
-    let tracks = session_next(db, user_id, &session_id, 8)
+    let tracks = session_next(db, user_id, &session_id, 8, app)
         .await?
         .unwrap_or_default();
     Ok((session_id, tracks))
@@ -1168,19 +1551,17 @@ pub async fn session_next(
     user_id: &str,
     session_id: &str,
     count: i64,
+    app: Option<&Arc<RwLock<crate::AppState>>>,
 ) -> Result<Option<Vec<Value>>> {
     let Some(mut session) = load_session(db, user_id, session_id).await? else {
         return Ok(None);
     };
     let count = count.clamp(1, 50) as usize;
-    let rules = session.mode.rules();
-    let (mut local, mut ytm, starred) = session_candidates(db, &session).await;
-    let surplus = (count * 4).max(count);
-    local.truncate(surplus);
-    ytm.truncate(surplus);
+    let (mut pool, starred) = session_candidates(db, &session, app).await;
+    pool.truncate((count * 4).max(count));
 
     let recent = session.state.history();
-    let ordered = rotate_sources(local, ytm, rules.ytm_share);
+    let ordered = rotate_weighted(pool.weighted(&SourcePlan::for_mode(session.mode)));
     let picked = select_tracks(ordered, count, &Selection::default(), &recent);
     session.state.record(&picked, ARTIST_COOLDOWN);
     session.state.decay(Ranking::default().decay);
@@ -1818,11 +2199,11 @@ mod tests {
             seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 5).await;
         }
 
-        let (session_id, first) = create_session(&db, "u", Mode::Mixed, None, None)
+        let (session_id, first) = create_session(&db, "u", Mode::Mixed, None, None, None)
             .await
             .unwrap();
         assert_eq!(first.len(), 8);
-        let second = session_next(&db, "u", &session_id, 8)
+        let second = session_next(&db, "u", &session_id, 8, None)
             .await
             .unwrap()
             .unwrap();
@@ -1848,7 +2229,7 @@ mod tests {
             seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 3).await;
         }
 
-        let (session_id, batch) = create_session(&db, "u", Mode::Mixed, None, None)
+        let (session_id, batch) = create_session(&db, "u", Mode::Mixed, None, None, None)
             .await
             .unwrap();
         let track_id = batch[0]["id"].as_str().unwrap().to_string();
@@ -1868,7 +2249,7 @@ mod tests {
                 .unwrap();
         assert_eq!(events.0, 3);
 
-        let next = session_next(&db, "u", &session_id, 12)
+        let next = session_next(&db, "u", &session_id, 12, None)
             .await
             .unwrap()
             .unwrap();
@@ -1882,7 +2263,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_session_is_not_found() {
         let db = crate::db::test_pool().await;
-        assert!(session_next(&db, "u", "missing", 5)
+        assert!(session_next(&db, "u", "missing", 5, None)
             .await
             .unwrap()
             .is_none());
@@ -1891,5 +2272,76 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    fn candidate_stub(id: &str, artist: &str) -> Candidate {
+        Candidate {
+            id: id.to_string(),
+            artist_key: artist_key(artist),
+            track_key: track_key(artist, id),
+            genre: None,
+            score: 0.0,
+            payload: Payload::Ytm(json!({
+                "id": id,
+                "title": id,
+                "artist": artist,
+                "source": "ytm",
+            })),
+        }
+    }
+
+    #[test]
+    fn empty_sources_do_not_starve_the_wave() {
+        let library: Vec<Candidate> = (0..4)
+            .map(|index| candidate_stub(&format!("t{index}"), &format!("Artist {index}")))
+            .collect();
+        let empty: Vec<Candidate> = Vec::new();
+        // Восемь десятых доли приходится на пустой источник — материал
+        // остальных приходит целиком.
+        let ordered = rotate_weighted(vec![(library, 0.2), (empty, 0.8)]);
+        assert_eq!(ordered.len(), 4);
+    }
+
+    #[test]
+    fn forgotten_needs_history_and_a_quiet_month() {
+        let now = 10_000_000;
+        let mut profile = Profile::default();
+        profile.tracks.insert(
+            "t0".into(),
+            TrackSignal {
+                plays: 3,
+                completions: 3,
+                skips: 0,
+                last_played: now - 70 * 86_400,
+            },
+        );
+        profile.tracks.insert(
+            "t1".into(),
+            TrackSignal {
+                plays: 3,
+                completions: 3,
+                skips: 0,
+                last_played: now - 86_400,
+            },
+        );
+        let starred = HashSet::new();
+        assert!(is_forgotten(
+            &candidate_stub("t0", "Artist"),
+            &profile,
+            &starred,
+            now
+        ));
+        assert!(!is_forgotten(
+            &candidate_stub("t1", "Artist"),
+            &profile,
+            &starred,
+            now
+        ));
+        assert!(!is_forgotten(
+            &candidate_stub("t2", "Artist"),
+            &profile,
+            &starred,
+            now
+        ));
     }
 }

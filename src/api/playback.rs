@@ -183,6 +183,7 @@ pub async fn api_live_session_create(
         mode,
         seed.map(|seed| seed.seed_type.as_str()),
         seed.map(|seed| seed.id.as_str()),
+        Some(&state),
     )
     .await
     {
@@ -207,7 +208,7 @@ pub async fn api_live_session_next(
         .get("count")
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(8);
-    match live::session_next(&db, &user.user_id, &session_id, count).await {
+    match live::session_next(&db, &user.user_id, &session_id, count, Some(&state)).await {
         Ok(Some(tracks)) => Json(json!({ "tracks": tracks })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "Live session not found"),
         Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
