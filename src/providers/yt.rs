@@ -156,6 +156,10 @@ impl YtProvider {
 
 // We need to import this constant from ytm
 const YTM_ARTIST_NAME: &str = "YouTube Music";
+/// Старый id `ytm` сохраняется, но отдаёт усечённый каталог.
+const ROOT_ALBUM_LIMIT: usize = 500;
+/// Одна группа букв: примерно 70–90 КБ ответа.
+const GROUP_ALBUM_LIMIT: usize = 200;
 
 #[async_trait]
 impl Provider for YtProvider {
@@ -168,6 +172,7 @@ impl Provider for YtProvider {
             });
         }
 
+        let catalog_limit = limit.clamp(1, 50);
         let result = self
             .execute_with_circuit(|| async {
                 let tracks = ytm::search_shadow_songs(&self.db, query, limit)
@@ -180,9 +185,61 @@ impl Provider for YtProvider {
                     search_tracks.push(self.track_meta_to_track(&meta, false));
                 }
 
+                // Альбомы и артисты: сначала уже известные теневой БД, затем
+                // живой поиск InnerTube (найденное запоминаем, чтобы карточка
+                // открывалась по каноническому id).
+                let mut albums: Vec<Album> =
+                    ytm::search_shadow_albums(&self.db, query, catalog_limit)
+                        .await
+                        .map_err(|e| ProviderError::Upstream(e.to_string()))?
+                        .iter()
+                        .map(|album| self.ytm_album_to_album(album))
+                        .collect();
+                let mut artists: Vec<Artist> =
+                    ytm::search_shadow_artists(&self.db, query, catalog_limit)
+                        .await
+                        .map_err(|e| ProviderError::Upstream(e.to_string()))?
+                        .iter()
+                        .map(|artist| self.ytm_artist_to_artist(artist))
+                        .collect();
+
+                if let Ok(remote) =
+                    ytm::innertube::search_albums(&self.ytm.client, &[], query, catalog_limit).await
+                {
+                    for album in &remote {
+                        if let Ok(stored) = ytm::remember_search_album(&self.db, album).await {
+                            albums.push(self.ytm_album_to_album(&stored));
+                        }
+                    }
+                }
+                if let Ok(remote) =
+                    ytm::innertube::search_artists(&self.ytm.client, &[], query, catalog_limit)
+                        .await
+                {
+                    for artist in &remote {
+                        if let Ok(stored) = ytm::remember_search_artist(&self.db, artist).await {
+                            artists.push(self.ytm_artist_to_artist(&stored));
+                        }
+                    }
+                }
+
+                // Свежие результаты InnerTube без счётчика треков и с пустым
+                // артистом в выдачу не идут: клиент показывает «songCount: 0».
+                albums.retain(|album| {
+                    album.track_count > 0
+                        && !album.name.trim().is_empty()
+                        && !album.artist.trim().is_empty()
+                });
+                let mut seen_albums = std::collections::HashSet::new();
+                albums.retain(|album| seen_albums.insert(album.id.clone()));
+                albums.truncate(catalog_limit);
+                let mut seen_artists = std::collections::HashSet::new();
+                artists.retain(|artist| seen_artists.insert(artist.id.clone()));
+                artists.truncate(catalog_limit);
+
                 Ok(SearchResult {
-                    artists: vec![],
-                    albums: vec![],
+                    artists,
+                    albums,
                     tracks: search_tracks,
                 })
             })
@@ -259,7 +316,33 @@ impl Provider for YtProvider {
         let artist_id = ytm::canonical_id(id)
             .ok_or_else(|| ProviderError::NotFound(format!("Invalid YT artist ID: {}", id)))?;
 
+        // «YouTube Music · A–E» — группа каталога: только её альбомы.
+        if let Some(group) = ytm::group_by_id(&artist_id) {
+            let albums = ytm::albums(&self.db)
+                .await
+                .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+            let group_albums: Vec<_> = albums
+                .into_iter()
+                .filter(|album| ytm::group_for(&album.artist).id == group.id)
+                .collect();
+            let album_count = group_albums.len() as i64;
+            return Ok(Artist {
+                id: group.id.to_string(),
+                name: group.name(),
+                album_count,
+                cover_art: group.id.to_string(),
+                artist_image_url: None,
+                albums: group_albums
+                    .iter()
+                    .take(GROUP_ALBUM_LIMIT)
+                    .map(|a| self.ytm_album_to_album(a))
+                    .collect(),
+            });
+        }
+
         // «YouTube Music» — виртуальный артист: весь каталог из теневой БД.
+        // Ответ усечён: 14 000 альбомов одним куском клиент не переварит,
+        // полный каталог доступен через группы букв.
         if self.is_catalog_root(&artist_id) {
             let albums = ytm::albums(&self.db)
                 .await
@@ -271,7 +354,11 @@ impl Provider for YtProvider {
                 album_count,
                 cover_art: ytm::ARTIST_ID.to_string(),
                 artist_image_url: None,
-                albums: albums.iter().map(|a| self.ytm_album_to_album(a)).collect(),
+                albums: albums
+                    .iter()
+                    .take(ROOT_ALBUM_LIMIT)
+                    .map(|a| self.ytm_album_to_album(a))
+                    .collect(),
             });
         }
 

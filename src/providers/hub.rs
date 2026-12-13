@@ -306,6 +306,80 @@ mod tests {
         assert_eq!(hub.album(&legacy).await.unwrap().id, album_id);
     }
 
+    #[tokio::test]
+    async fn ytm_catalog_is_split_into_letter_groups() {
+        let db = crate::db::test_pool().await;
+        for (video, artist, album) in [
+            ("a1", "Adele", "25"),
+            ("r1", "Radiohead", "OK Computer"),
+            ("m1", "Мумий Тролль", "Морская"),
+        ] {
+            sqlx::query(
+                "INSERT INTO ytm_tracks
+                     (video_id, title, artist, album, duration_ms, created_at, last_used_at)
+                 VALUES (?, 'Song', ?, ?, 200000, 1, 1)",
+            )
+            .bind(video)
+            .bind(artist)
+            .bind(album)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
+        let hub = Hub::new(db, ytm, Config::default());
+
+        // Старый id `ytm` остаётся рабочим, но каталог усечён.
+        let root = hub.artist("ytm").await.expect("виртуальный артист");
+        assert_eq!(root.album_count, 3);
+        assert_eq!(root.albums.len(), 3);
+
+        let latin = hub.artist("ytm-group-a-e").await.unwrap();
+        assert_eq!(latin.name, "YouTube Music · A–E");
+        assert_eq!(latin.album_count, 1);
+        assert_eq!(latin.albums[0].artist, "Adele");
+        assert_eq!(
+            hub.artist("ytm-group-p-t").await.unwrap().albums[0].artist,
+            "Radiohead"
+        );
+
+        let cyrillic = hub.artist("ytm-group-cyr-m-r").await.unwrap();
+        assert_eq!(cyrillic.album_count, 1);
+        assert_eq!(cyrillic.albums[0].artist, "Мумий Тролль");
+
+        assert!(hub.artist("ytm-group-u-z").await.unwrap().albums.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ytm_group_response_is_capped_for_mobile_clients() {
+        let db = crate::db::test_pool().await;
+        for index in 0..520 {
+            sqlx::query(
+                "INSERT INTO ytm_tracks
+                     (video_id, title, artist, album, duration_ms, created_at, last_used_at)
+                 VALUES (?, 'Song', 'Adele', ?, 200000, 1, 1)",
+            )
+            .bind(format!("adele-{index}"))
+            .bind(format!("Album {index}"))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
+        let hub = Hub::new(db, ytm, Config::default());
+
+        let group = hub.artist("ytm-group-a-e").await.unwrap();
+        assert_eq!(group.album_count, 520);
+        assert_eq!(group.albums.len(), 200);
+        let size = serde_json::to_vec(&group.albums).unwrap().len();
+        assert!(size < 500 * 1024, "ответ группы {size} байт");
+
+        // Старый корневой id усечён до 500 альбомов, а не отдаёт весь каталог.
+        let root = hub.artist("ytm").await.unwrap();
+        assert_eq!(root.album_count, 520);
+        assert_eq!(root.albums.len(), 500);
+    }
+
     /// Subsonic-клиенты перематывают через Range: заголовки должны дойти
     /// до провайдера, а не потеряться в Hub.
     #[tokio::test]

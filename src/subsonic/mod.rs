@@ -626,14 +626,18 @@ async fn load_index(
             .push(artist_json(&id, &name, album_count));
     }
 
-    // Виртуальный артист «YouTube Music»: под ним — альбомы из теневой БД
-    // метаданных. Мобильные клиенты открывают его как обычного артиста.
+    // Виртуальный артист «YouTube Music» и его группы букв: под каждым —
+    // только альбомы этой группы, иначе getArtist отдаёт весь каталог.
     if ytm_album_count > 0 {
-        groups.entry("Y".to_string()).or_default().push(artist_json(
+        let index = groups.entry("Y".to_string()).or_default();
+        index.push(artist_json(
             crate::ytm::ARTIST_ID,
             crate::ytm::ARTIST_NAME,
             ytm_album_count,
         ));
+        for group in crate::ytm::LETTER_GROUPS {
+            index.push(artist_json(group.id, &group.name(), 0));
+        }
     }
 
     Ok(groups
@@ -1817,13 +1821,18 @@ async fn search3_new(
     }
 
     let song_count = int_param(&params, "songCount", 40).clamp(1, 200) as usize;
+    let album_count = int_param(&params, "albumCount", 20).clamp(1, 100) as usize;
+    let artist_count = int_param(&params, "artistCount", 20).clamp(1, 100) as usize;
 
     let hub = {
         let s = state.read().await;
         s.hub.clone()
     };
 
-    let search_result = hub.search(&query, song_count).await;
+    // Один запрос к провайдерам на все три вида: лимиты применяются к
+    // каждой коллекции отдельно, как просит клиент.
+    let fetch_limit = song_count.max(album_count).max(artist_count);
+    let search_result = hub.search(&query, fetch_limit).await;
 
     let search_result = match search_result {
         Ok(r) => r,
@@ -1839,12 +1848,14 @@ async fn search3_new(
     let artists: Vec<Value> = search_result
         .artists
         .into_iter()
+        .take(artist_count)
         .map(|a| artist_json(&a.id, &a.name, a.album_count))
         .collect();
 
     let albums: Vec<Value> = search_result
         .albums
         .into_iter()
+        .take(album_count)
         .map(|a| {
             album_json(
                 &a.id,
@@ -1862,6 +1873,7 @@ async fn search3_new(
     let tracks: Vec<Value> = search_result
         .tracks
         .into_iter()
+        .take(song_count)
         .map(|t| {
             let starred = star_map.contains(&t.id);
             song_json(
@@ -4237,5 +4249,90 @@ mod tests {
         assert!(rounded.get("year").is_none());
         let known = album_json("a", "A", "Artist", "ar", 3, 120, Some(1999), 0);
         assert_eq!(known["year"], 1999);
+    }
+
+    async fn seed_shadow_catalog(db: &sqlx::SqlitePool) {
+        sqlx::query(
+            "INSERT INTO ytm_tracks
+                 (video_id, title, artist, album, duration_ms, created_at, last_used_at)
+             VALUES ('psy-1', 'Gangnam Style', 'PSY', 'Psy 6', 253000, 1, 1)",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        seed_ytm_album(db, "ytm-album-psy", "Psy 6", 4, "pop", 1).await;
+        sqlx::query(
+            "INSERT INTO ytm_artists (artist_id, name, created_at, synced_at)
+             VALUES (?, 'PSY', 1, 1)",
+        )
+        .bind(crate::ytm::artist_id_for("PSY"))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_artists_lists_ytm_letter_groups() {
+        let (state, db) = test_app().await;
+        seed_shadow_catalog(&db).await;
+
+        let body = get_artists(State(state), Query(HashMap::new())).await;
+        let index = body.0["subsonic-response"]["artists"]["index"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|index| index["name"] == "Y")
+            .expect("индекс YouTube Music");
+        let artists = index["artist"].as_array().unwrap();
+        assert!(artists.iter().any(|a| a["id"] == "ytm"));
+        assert_eq!(
+            artists
+                .iter()
+                .filter(|a| a["id"].as_str().unwrap().starts_with("ytm-group-"))
+                .count(),
+            crate::ytm::LETTER_GROUPS.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn search3_returns_ytm_albums_and_artists() {
+        let (state, db) = test_app().await;
+        seed_shadow_catalog(&db).await;
+
+        let mut params = HashMap::new();
+        params.insert("query".to_string(), "psy".to_string());
+        params.insert("songCount".to_string(), "5".to_string());
+        params.insert("albumCount".to_string(), "3".to_string());
+        params.insert("artistCount".to_string(), "3".to_string());
+        let body = search3_new(State(state), Extension(test_user()), Query(params)).await;
+
+        let result = &body.0["subsonic-response"]["searchResult3"];
+        let albums = result["album"].as_array().unwrap();
+        let artists = result["artist"].as_array().unwrap();
+        // Лимиты соблюдены, теневой альбом и артист присутствуют; свежие
+        // результаты InnerTube могут добавиться сверх фикстуры.
+        assert!(!albums.is_empty(), "{result}");
+        assert!(albums.len() <= 3, "{result}");
+        assert!(artists.len() <= 3, "{result}");
+        assert!(albums.iter().all(|a| a["id"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::ytm::ALBUM_PREFIX)
+            && a["songCount"].as_i64().unwrap() > 0
+            && !a["name"].as_str().unwrap().trim().is_empty()));
+        assert!(artists[0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::ytm::ARTIST_PREFIX));
+        assert!(albums
+            .iter()
+            .any(|a| a["name"] == "Psy 6" && a["songCount"] == 4));
+        let psy_id = crate::ytm::artist_id_for("PSY");
+        assert!(artists.iter().any(|a| a["id"] == psy_id), "{result}");
+        assert!(result["song"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "ytm-psy-1"));
     }
 }

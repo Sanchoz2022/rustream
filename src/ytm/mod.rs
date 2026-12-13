@@ -37,6 +37,124 @@ pub const ARTIST_ID: &str = "ytm";
 pub const ARTIST_NAME: &str = "YouTube Music";
 pub const ALBUM_PREFIX: &str = "ytm-album-";
 pub const ARTIST_PREFIX: &str = "ytm-artist-";
+/// Виртуальные артисты-группы каталога: «YouTube Music · A–E» и т.п.
+/// Один корневой артист `ytm` со всем каталогом не помещается в ответ
+/// мобильного клиента, поэтому каталог разложен по группам букв.
+pub const GROUP_PREFIX: &str = "ytm-group-";
+
+pub struct LetterGroup {
+    pub id: &'static str,
+    pub label: &'static str,
+    from: char,
+    to: char,
+}
+
+impl LetterGroup {
+    pub fn name(&self) -> String {
+        format!("{ARTIST_NAME} · {}", self.label)
+    }
+
+    pub fn contains(&self, ch: char) -> bool {
+        match self.id {
+            "ytm-group-hash" => !ch.is_alphanumeric(),
+            "ytm-group-digits" => ch.is_ascii_digit(),
+            _ => {
+                let ch = ch.to_uppercase().next().unwrap_or(ch);
+                ch >= self.from && ch <= self.to
+            }
+        }
+    }
+}
+
+/// Не больше ~30 групп: латиница и кириллица нарезаны диапазонами.
+pub const LETTER_GROUPS: &[LetterGroup] = &[
+    LetterGroup {
+        id: "ytm-group-hash",
+        label: "#",
+        from: '\0',
+        to: '\0',
+    },
+    LetterGroup {
+        id: "ytm-group-digits",
+        label: "0–9",
+        from: '\0',
+        to: '\0',
+    },
+    LetterGroup {
+        id: "ytm-group-a-e",
+        label: "A–E",
+        from: 'A',
+        to: 'E',
+    },
+    LetterGroup {
+        id: "ytm-group-f-j",
+        label: "F–J",
+        from: 'F',
+        to: 'J',
+    },
+    LetterGroup {
+        id: "ytm-group-k-o",
+        label: "K–O",
+        from: 'K',
+        to: 'O',
+    },
+    LetterGroup {
+        id: "ytm-group-p-t",
+        label: "P–T",
+        from: 'P',
+        to: 'T',
+    },
+    LetterGroup {
+        id: "ytm-group-u-z",
+        label: "U–Z",
+        from: 'U',
+        to: 'Z',
+    },
+    LetterGroup {
+        id: "ytm-group-cyr-a-e",
+        label: "А–Е",
+        from: 'А',
+        to: 'Е',
+    },
+    LetterGroup {
+        id: "ytm-group-cyr-zh-l",
+        label: "Ж–Л",
+        from: 'Ж',
+        to: 'Л',
+    },
+    LetterGroup {
+        id: "ytm-group-cyr-m-r",
+        label: "М–Р",
+        from: 'М',
+        to: 'Р',
+    },
+    LetterGroup {
+        id: "ytm-group-cyr-s-h",
+        label: "С–Х",
+        from: 'С',
+        to: 'Х',
+    },
+    LetterGroup {
+        id: "ytm-group-cyr-c-ya",
+        label: "Ц–Я",
+        from: 'Ц',
+        to: 'Я',
+    },
+];
+
+pub fn group_for(artist: &str) -> &'static LetterGroup {
+    let first = artist.trim().chars().next().unwrap_or('#');
+    LETTER_GROUPS
+        .iter()
+        .find(|group| group.contains(first))
+        .unwrap_or(&LETTER_GROUPS[0])
+}
+
+pub fn group_by_id(id: &str) -> Option<&'static LetterGroup> {
+    id.starts_with(GROUP_PREFIX)
+        .then(|| LETTER_GROUPS.iter().find(|group| group.id == id))
+        .flatten()
+}
 /// Префикс, которым промежуточная сборка помечала те же id (`yt:<rest>`).
 /// Такой id принимается на входе и приводится к каноническому.
 pub const LEGACY_PREFIX: &str = "yt:";
@@ -462,6 +580,186 @@ pub async fn search_shadow(
 /// Returns raw Song structs for internal use (providers, etc.).
 pub async fn search_shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<Song>> {
     shadow_songs(db, query, limit).await
+}
+
+/// Альбомы каталога по запросу: только обогащённые строки, чтобы в поиске
+/// не появлялись альбомы с `songCount: 0` и пустым названием.
+pub async fn search_shadow_albums(
+    db: &SqlitePool,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<YtmAlbum>> {
+    let pattern = format!("%{}%", query.trim());
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT album_id, browse_id, title, artist, artist_id, year, genre,
+                track_count, duration_ms, created_at
+         FROM ytm_albums
+         WHERE track_count > 0 AND trim(title) != '' AND trim(artist) != ''
+           AND (title LIKE ?1 OR artist LIKE ?1)
+         ORDER BY track_count DESC, title COLLATE NOCASE
+         LIMIT ?2",
+    )
+    .bind(&pattern)
+    .bind(limit.clamp(1, 100) as i64)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(album_id, browse_id, title, artist, owner, year, genre, count, duration, created)| {
+                YtmAlbum {
+                    id: album_id,
+                    browse_id,
+                    album: title,
+                    artist,
+                    artist_id: owner,
+                    year,
+                    genre,
+                    track_count: count,
+                    duration_ms: duration,
+                    created_at: created,
+                }
+            },
+        )
+        .collect())
+}
+
+/// Артисты каталога по запросу (id канонический, `ytm-artist-<hash>`).
+pub async fn search_shadow_artists(
+    db: &SqlitePool,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<YtmArtist>> {
+    let pattern = format!("%{}%", query.trim());
+    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT artist_id, browse_id, name, thumbnail, description, created_at
+         FROM ytm_artists
+         WHERE trim(name) != '' AND name LIKE ?1
+         ORDER BY name COLLATE NOCASE
+         LIMIT ?2",
+    )
+    .bind(&pattern)
+    .bind(limit.clamp(1, 100) as i64)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(artist_id, browse_id, name, thumbnail, description, created_at)| YtmArtist {
+                artist_id,
+                browse_id,
+                name,
+                thumbnail,
+                description,
+                created_at,
+            },
+        )
+        .collect())
+}
+
+/// Кладёт альбом из поиска InnerTube в каталог, чтобы getAlbum сразу
+/// открывался по каноническому id, не дожидаясь импорта треков.
+pub async fn remember_search_album(db: &SqlitePool, album: &innertube::Album) -> Result<YtmAlbum> {
+    let now = chrono::Utc::now().timestamp();
+    let artist_id = artist_id_for(&album.artist);
+    if !album.artist.is_empty() {
+        sqlx::query(
+            "INSERT INTO ytm_artists
+                 (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
+             VALUES (?, '', ?, '', '', ?, ?)
+             ON CONFLICT (artist_id) DO NOTHING",
+        )
+        .bind(&artist_id)
+        .bind(&album.artist)
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await?;
+    }
+    let id = album_id_for(&album.artist, &album.title);
+    sqlx::query(
+        "INSERT INTO ytm_albums
+             (album_id, browse_id, title, artist, artist_id, year, track_count,
+              thumbnail, created_at, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (album_id) DO UPDATE SET
+             browse_id = CASE WHEN excluded.browse_id != '' THEN excluded.browse_id ELSE ytm_albums.browse_id END,
+             year = COALESCE(excluded.year, ytm_albums.year),
+             track_count = CASE WHEN excluded.track_count > 0 THEN excluded.track_count ELSE ytm_albums.track_count END,
+             thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_albums.thumbnail END",
+    )
+    .bind(&id)
+    .bind(&album.browse_id)
+    .bind(&album.title)
+    .bind(&album.artist)
+    .bind(&artist_id)
+    .bind(album.year)
+    .bind(album.track_count)
+    .bind(&album.thumbnail)
+    .bind(now)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(YtmAlbum {
+        id,
+        browse_id: album.browse_id.clone(),
+        album: album.title.clone(),
+        artist: album.artist.clone(),
+        artist_id,
+        year: album.year,
+        genre: None,
+        track_count: album.track_count,
+        duration_ms: 0,
+        created_at: now,
+    })
+}
+
+/// Кладёт артиста из поиска InnerTube в каталог: страница артиста тогда
+/// открывается по id из выдачи, а не отвечает «Artist not found».
+pub async fn remember_search_artist(
+    db: &SqlitePool,
+    artist: &innertube::Artist,
+) -> Result<YtmArtist> {
+    let now = chrono::Utc::now().timestamp();
+    let artist_id = artist_id_for(&artist.name);
+    sqlx::query(
+        "INSERT INTO ytm_artists
+             (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (artist_id) DO UPDATE SET
+             browse_id = CASE WHEN excluded.browse_id != '' THEN excluded.browse_id ELSE ytm_artists.browse_id END,
+             name = excluded.name,
+             thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_artists.thumbnail END",
+    )
+    .bind(&artist_id)
+    .bind(&artist.browse_id)
+    .bind(&artist.name)
+    .bind(&artist.thumbnail)
+    .bind(&artist.description)
+    .bind(now)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(YtmArtist {
+        artist_id,
+        browse_id: artist.browse_id.clone(),
+        name: artist.name.clone(),
+        thumbnail: artist.thumbnail.clone(),
+        description: artist.description.clone(),
+        created_at: now,
+    })
 }
 
 /// Анонимный поиск YouTube Music (без cookies профиля). Служит резолверу
@@ -4292,5 +4590,36 @@ mod tests {
         let albums = albums(&db).await.unwrap();
         assert_eq!(albums.len(), 1);
         assert_eq!(albums[0].track_count, 9);
+    }
+
+    #[tokio::test]
+    async fn search_shadow_artists_finds_rows_by_name() {
+        let db = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT INTO ytm_artists (artist_id, name, created_at, synced_at)
+             VALUES ('ytm-artist-psy', 'PSY', 1, 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let found = search_shadow_artists(&db, "psy", 5).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].artist_id, "ytm-artist-psy");
+    }
+
+    #[test]
+    fn letter_groups_cover_ascii_cyrillic_and_junk() {
+        assert!(LETTER_GROUPS.len() <= 30);
+        assert_eq!(group_for("Adele").id, "ytm-group-a-e");
+        assert_eq!(group_for("radiohead").id, "ytm-group-p-t");
+        assert_eq!(group_for("Мумий Тролль").id, "ytm-group-cyr-m-r");
+        assert_eq!(group_for("яблоко").id, "ytm-group-cyr-c-ya");
+        assert_eq!(group_for("2Pac").id, "ytm-group-digits");
+        assert_eq!(group_for("!!!").id, "ytm-group-hash");
+        assert_eq!(
+            group_by_id("ytm-group-hash").unwrap().name(),
+            "YouTube Music · #"
+        );
+        assert!(group_by_id("ytm-album-x").is_none());
     }
 }
