@@ -277,6 +277,31 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             updated_at INTEGER NOT NULL
         );
 
+        -- Волна Live: состояние сессии (веса, кулдаун, исключения) живёт в
+        -- state_json и переживает перезапуск сервера.
+        CREATE TABLE IF NOT EXISTS live_sessions (
+            session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'mixed',
+            seed_type TEXT,
+            seed_id TEXT,
+            created_at INTEGER NOT NULL,
+            state_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_live_sessions_user
+            ON live_sessions(user_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS live_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            track_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            at_ms INTEGER NOT NULL,
+            position_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_live_events_session
+            ON live_events(session_id, event_id);
+
         -- Локальная очередь скробблов. Каждый запрос /rest/scrobble с
         -- submission=true попадает сюда и позже выгружается воркером в
         -- ListenBrainz от имени конкретного пользователя. Треки YouTube

@@ -103,6 +103,15 @@ pub fn protected_routes() -> Router<Arc<RwLock<AppState>>> {
         .route("/api/plays/update", post(playback::api_update_play))
         .route("/api/live/queue", get(playback::api_live_queue))
         .route("/api/live/mixes", get(playback::api_live_mixes))
+        .route("/api/live/session", post(playback::api_live_session_create))
+        .route(
+            "/api/live/session/:session_id/next",
+            get(playback::api_live_session_next),
+        )
+        .route(
+            "/api/live/session/:session_id/feedback",
+            post(playback::api_live_session_feedback),
+        )
         .route("/api/lastfm/connect", get(playback::api_lastfm_connect))
         .route("/api/lastfm/complete", post(playback::api_lastfm_complete))
 }

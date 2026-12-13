@@ -1,4 +1,5 @@
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -292,8 +293,10 @@ enum Payload {
 }
 
 pub struct Candidate {
+    pub id: String,
     pub artist_key: String,
     pub track_key: String,
+    pub genre: Option<String>,
     pub score: f64,
     payload: Payload,
 }
@@ -411,6 +414,8 @@ async fn local_candidates(
     profile: &Profile,
     starred: &HashSet<String>,
     disliked: &HashSet<String>,
+    genres: &HashMap<String, String>,
+    ranking: &Ranking,
     now: i64,
 ) -> Vec<Candidate> {
     let rows: Vec<SongRow> = sqlx::query_as(SONG_SELECT)
@@ -422,15 +427,17 @@ async fn local_candidates(
         .into_iter()
         .filter(|row| !disliked.contains(&row.0))
         .map(|row| {
-            let mut score: f64 = rand::random::<f64>() * 2.0;
+            let mut score: f64 = rand::random::<f64>() * ranking.jitter;
             if starred.contains(&row.0) {
-                score += 5.0;
+                score += ranking.star;
             }
             score += profile.artist_weight(&artist_key(&row.11), now);
             score += profile.track_bonus(&row.0, now);
             Candidate {
+                id: row.0.clone(),
                 artist_key: artist_key(&row.11),
                 track_key: track_key(&row.11, &row.1),
+                genre: genres.get(&row.0).cloned(),
                 score,
                 payload: Payload::Local(Box::new(row)),
             }
@@ -442,6 +449,19 @@ async fn local_candidates(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     out
+}
+
+/// Жанр альбома по треку — для жанровых весов сессии.
+async fn local_genres(db: &SqlitePool) -> HashMap<String, String> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT t.track_id, al.genre
+         FROM tracks t JOIN albums al ON al.album_id = t.album_id
+         WHERE al.genre IS NOT NULL AND TRIM(al.genre) != ''",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().collect()
 }
 
 /// Сырые написания артистов, которые профиль считает любимыми: ключ считается
@@ -517,6 +537,7 @@ async fn ytm_candidates(
     profile: &Profile,
     starred: &HashSet<String>,
     disliked: &HashSet<String>,
+    ranking: &Ranking,
     now: i64,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
@@ -531,15 +552,17 @@ async fn ytm_candidates(
         if !keys.insert(key.clone()) {
             return;
         }
-        let mut score: f64 = rand::random::<f64>() * 2.6 + 0.6;
+        let mut score: f64 = rand::random::<f64>() * (ranking.jitter + 0.6) + 0.6;
         if starred.contains(&id) {
-            score += 5.0;
+            score += ranking.star;
         }
         score += profile.artist_weight(&artist_key(&artist), now);
         score += profile.track_bonus(&id, now);
         out.push(Candidate {
+            id: id.clone(),
             artist_key: artist_key(&artist),
             track_key: key,
+            genre: None,
             score,
             payload: Payload::Ytm(ytm_track_json(
                 &video_id,
@@ -621,8 +644,11 @@ pub async fn live_queue(db: &SqlitePool, user_id: &str, count: i64) -> Result<Ve
     let disliked = disliked_set(db, user_id).await;
     let profile = load_profile(db, user_id).await;
 
-    let mut local = local_candidates(db, &profile, &star_map, &disliked, now).await;
-    let mut ytm = ytm_candidates(db, &profile, &star_map, &disliked, now).await;
+    let genres = local_genres(db).await;
+    let ranking = Ranking::default();
+    let mut local =
+        local_candidates(db, &profile, &star_map, &disliked, &genres, &ranking, now).await;
+    let mut ytm = ytm_candidates(db, &profile, &star_map, &disliked, &ranking, now).await;
     let surplus = (count * 4).max(count);
     local.truncate(surplus);
     ytm.truncate(surplus);
@@ -633,6 +659,668 @@ pub async fn live_queue(db: &SqlitePool, user_id: &str, count: i64) -> Result<Ve
         .into_iter()
         .map(|candidate| candidate.into_json(&star_map))
         .collect())
+}
+
+/// Режим волны. Отличия режимов — доли источников и вес знакомого материала,
+/// всё в одном месте и без ML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Familiar,
+    Mixed,
+    Discover,
+    Popular,
+}
+
+impl Mode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "familiar" => Some(Self::Familiar),
+            "mixed" | "" => Some(Self::Mixed),
+            "discover" => Some(Self::Discover),
+            "popular" => Some(Self::Popular),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Familiar => "familiar",
+            Self::Mixed => "mixed",
+            Self::Discover => "discover",
+            Self::Popular => "popular",
+        }
+    }
+
+    fn rules(self) -> ModeRules {
+        match self {
+            Self::Familiar => ModeRules {
+                ytm_share: 0.1,
+                profile_weight: 1.4,
+                discover: false,
+            },
+            Self::Mixed => ModeRules {
+                ytm_share: YTM_SHARE,
+                profile_weight: 1.0,
+                discover: false,
+            },
+            Self::Discover => ModeRules {
+                ytm_share: 0.5,
+                profile_weight: 0.4,
+                discover: true,
+            },
+            Self::Popular => ModeRules {
+                ytm_share: 0.3,
+                profile_weight: 1.1,
+                discover: false,
+            },
+        }
+    }
+}
+
+struct ModeRules {
+    ytm_share: f64,
+    profile_weight: f64,
+    discover: bool,
+}
+
+/// Веса линейного ранжирования — одна точка настройки.
+#[derive(Debug, Clone)]
+pub struct Ranking {
+    pub star: f64,
+    pub artist: f64,
+    pub genre: f64,
+    pub track: f64,
+    pub jitter: f64,
+    pub finish: f64,
+    pub finish_artist: f64,
+    pub skip_track: f64,
+    pub skip_artist: f64,
+    pub like: f64,
+    pub like_artist: f64,
+    pub like_neighbour: f64,
+    pub dislike: f64,
+    pub decay: f64,
+    pub skip_streak_limit: i64,
+    pub exclude_emissions: usize,
+}
+
+impl Default for Ranking {
+    fn default() -> Self {
+        Self {
+            star: 5.0,
+            artist: 2.5,
+            genre: 1.2,
+            track: 1.5,
+            jitter: 2.0,
+            finish: 1.0,
+            finish_artist: 0.6,
+            skip_track: 1.2,
+            skip_artist: 0.5,
+            like: 2.0,
+            like_artist: 1.5,
+            like_neighbour: 0.5,
+            dislike: 100.0,
+            decay: 0.97,
+            skip_streak_limit: 3,
+            exclude_emissions: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSession {
+    pub session_id: String,
+    pub user_id: String,
+    pub mode: Mode,
+    pub seed_type: Option<String>,
+    pub seed_id: Option<String>,
+    pub state: SessionState,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmittedTrack {
+    pub artist: String,
+    #[serde(default)]
+    pub genre: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArtistState {
+    #[serde(default)]
+    pub weight: f64,
+    #[serde(default)]
+    pub plays: i64,
+    #[serde(default)]
+    pub skips: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackState {
+    #[serde(default)]
+    pub weight: f64,
+    #[serde(default)]
+    pub plays: i64,
+    #[serde(default)]
+    pub skips: i64,
+}
+
+/// Состояние волны: веса артистов, жанров и треков с экспоненциальным
+/// забыванием, кулдаун, исключения и дизлайки. Хранится как state_json.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionState {
+    #[serde(default)]
+    pub artists: HashMap<String, ArtistState>,
+    #[serde(default)]
+    pub genres: HashMap<String, f64>,
+    #[serde(default)]
+    pub tracks: HashMap<String, TrackState>,
+    #[serde(default)]
+    pub emitted: HashMap<String, EmittedTrack>,
+    #[serde(default)]
+    pub queue: Vec<(String, String)>,
+    #[serde(default)]
+    pub seen: Vec<String>,
+    #[serde(default)]
+    pub skipped: HashMap<String, i64>,
+    #[serde(default)]
+    pub excluded: HashMap<String, usize>,
+    #[serde(default)]
+    pub disliked: Vec<String>,
+    #[serde(default)]
+    pub emitted_count: usize,
+}
+
+impl SessionState {
+    fn artist_weight(&self, key: &str) -> f64 {
+        self.artists
+            .get(key)
+            .map(|state| state.weight)
+            .unwrap_or(0.0)
+    }
+
+    fn track_weight(&self, id: &str) -> f64 {
+        self.tracks.get(id).map(|state| state.weight).unwrap_or(0.0)
+    }
+
+    fn genre_weight(&self, genre: &Option<String>) -> f64 {
+        genre
+            .as_deref()
+            .map(|genre| {
+                self.genres
+                    .get(&normalise_genre(genre))
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+            .unwrap_or(0.0)
+    }
+
+    fn is_excluded(&self, key: &str) -> bool {
+        self.excluded
+            .get(key)
+            .map(|until| *until > self.emitted_count)
+            .unwrap_or(false)
+    }
+
+    fn is_disliked(&self, id: &str) -> bool {
+        self.disliked.iter().any(|other| other == id)
+    }
+
+    fn history(&self) -> Vec<RecentTrack> {
+        self.queue
+            .iter()
+            .rev()
+            .map(|(artist, key)| RecentTrack {
+                artist_key: artist.clone(),
+                track_key: key.clone(),
+                at: 0,
+            })
+            .collect()
+    }
+
+    fn decay(&mut self, factor: f64) {
+        for artist in self.artists.values_mut() {
+            artist.weight *= factor;
+        }
+        for genre in self.genres.values_mut() {
+            *genre *= factor;
+        }
+    }
+
+    fn record(&mut self, picked: &[Candidate], cooldown: usize) {
+        for candidate in picked {
+            self.emitted.insert(
+                candidate.id.clone(),
+                EmittedTrack {
+                    artist: candidate.artist_key.clone(),
+                    genre: candidate.genre.clone(),
+                },
+            );
+            self.seen.push(candidate.track_key.clone());
+            self.queue
+                .push((candidate.artist_key.clone(), candidate.track_key.clone()));
+            while self.queue.len() > cooldown {
+                self.queue.remove(0);
+            }
+            self.emitted_count += 1;
+        }
+        if self.seen.len() > 2000 {
+            let excess = self.seen.len() - 2000;
+            self.seen.drain(..excess);
+        }
+    }
+}
+
+fn normalise_genre(genre: &str) -> String {
+    genre.trim().to_lowercase()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feedback {
+    Play,
+    Finish,
+    Skip,
+    Like,
+    Dislike,
+    Unlike,
+}
+
+impl Feedback {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "play" => Some(Self::Play),
+            "finish" => Some(Self::Finish),
+            "skip" => Some(Self::Skip),
+            "like" => Some(Self::Like),
+            "dislike" => Some(Self::Dislike),
+            "unlike" => Some(Self::Unlike),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Finish => "finish",
+            Self::Skip => "skip",
+            Self::Like => "like",
+            Self::Dislike => "dislike",
+            Self::Unlike => "unlike",
+        }
+    }
+}
+
+async fn load_session(
+    db: &SqlitePool,
+    user_id: &str,
+    session_id: &str,
+) -> Result<Option<LiveSession>> {
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT session_id, user_id, mode, seed_type, seed_id, state_json
+         FROM live_sessions WHERE session_id = ? AND user_id = ?",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(
+        |(session_id, user_id, mode, seed_type, seed_id, state_json)| LiveSession {
+            session_id,
+            user_id,
+            mode: Mode::parse(&mode).unwrap_or(Mode::Mixed),
+            seed_type,
+            seed_id,
+            state: serde_json::from_str(&state_json).unwrap_or_default(),
+        },
+    ))
+}
+
+async fn save_session(db: &SqlitePool, session: &LiveSession) -> Result<()> {
+    let state_json = serde_json::to_string(&session.state).unwrap_or_else(|_| "{}".into());
+    sqlx::query(
+        "UPDATE live_sessions SET mode = ?, state_json = ? WHERE session_id = ? AND user_id = ?",
+    )
+    .bind(session.mode.as_str())
+    .bind(state_json)
+    .bind(&session.session_id)
+    .bind(&session.user_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn track_artist_key(db: &SqlitePool, track_id: &str) -> Option<String> {
+    if let Some(video_id) = track_id.strip_prefix(crate::ytm::ID_PREFIX) {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT artist FROM ytm_tracks WHERE video_id = ?")
+                .bind(video_id)
+                .fetch_optional(db)
+                .await
+                .ok()?;
+        return row.map(|(artist,)| artist_key(&artist));
+    }
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT ar.name FROM tracks t JOIN artists ar ON ar.artist_id = t.artist_id
+         WHERE t.track_id = ?",
+    )
+    .bind(track_id)
+    .fetch_optional(db)
+    .await
+    .ok()?;
+    row.map(|(name,)| artist_key(&name))
+}
+
+async fn neighbours_by_genre(db: &SqlitePool, genre: &str) -> Vec<String> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT ar.name FROM albums al JOIN artists ar ON ar.artist_id = al.artist_id
+         WHERE lower(trim(al.genre)) = ?",
+    )
+    .bind(genre)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().map(|(name,)| artist_key(&name)).collect()
+}
+
+fn rank_session(
+    candidates: &mut Vec<Candidate>,
+    state: &SessionState,
+    ranking: &Ranking,
+    rules: &ModeRules,
+    seen: &HashSet<String>,
+    seed: Option<&str>,
+) {
+    candidates.retain(|candidate| {
+        !state.is_excluded(&candidate.artist_key)
+            && !state.is_disliked(&candidate.id)
+            && !seen.contains(&candidate.track_key)
+    });
+    for candidate in candidates.iter_mut() {
+        candidate.score +=
+            state.artist_weight(&candidate.artist_key) * ranking.artist * rules.profile_weight;
+        candidate.score += state.track_weight(&candidate.id) * ranking.track;
+        candidate.score += state.genre_weight(&candidate.genre) * ranking.genre;
+        if Some(candidate.artist_key.as_str()) == seed {
+            candidate.score += ranking.artist * rules.profile_weight;
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+async fn session_candidates(
+    db: &SqlitePool,
+    session: &LiveSession,
+) -> (Vec<Candidate>, Vec<Candidate>, HashSet<String>) {
+    let now = chrono::Utc::now().timestamp();
+    let ranking = Ranking::default();
+    let rules = session.mode.rules();
+    let starred = starred_set(db, &session.user_id).await;
+    let disliked = disliked_set(db, &session.user_id).await;
+    let profile = load_profile(db, &session.user_id).await;
+    let genres = local_genres(db).await;
+
+    let mut local =
+        local_candidates(db, &profile, &starred, &disliked, &genres, &ranking, now).await;
+    let mut ytm = ytm_candidates(db, &profile, &starred, &disliked, &ranking, now).await;
+    let seen: HashSet<String> = session.state.seen.iter().cloned().collect();
+    let seed = session_seed_artist(db, session).await;
+
+    if rules.discover {
+        let cutoff = now - 90 * 86_400;
+        let busy: HashSet<String> = profile
+            .artists
+            .iter()
+            .filter(|(_, signal)| signal.completions >= 3 && signal.last_played >= cutoff)
+            .map(|(key, _)| key.clone())
+            .collect();
+        local.retain(|candidate| !busy.contains(&candidate.artist_key));
+        ytm.retain(|candidate| !busy.contains(&candidate.artist_key));
+    }
+
+    rank_session(
+        &mut local,
+        &session.state,
+        &ranking,
+        &rules,
+        &seen,
+        seed.as_deref(),
+    );
+    rank_session(
+        &mut ytm,
+        &session.state,
+        &ranking,
+        &rules,
+        &seen,
+        seed.as_deref(),
+    );
+    (local, ytm, starred)
+}
+
+/// Артист сида: волна от трека или от исполнителя остаётся к нему привязанной,
+/// даже когда исходный трек уже выдан.
+async fn session_seed_artist(db: &SqlitePool, session: &LiveSession) -> Option<String> {
+    let (kind, id) = (session.seed_type.as_deref()?, session.seed_id.as_deref()?);
+    match kind {
+        "artist" => Some(artist_key(id)),
+        "track" => track_artist_key(db, id).await,
+        _ => None,
+    }
+}
+
+pub async fn create_session(
+    db: &SqlitePool,
+    user_id: &str,
+    mode: Mode,
+    seed_type: Option<&str>,
+    seed_id: Option<&str>,
+) -> Result<(String, Vec<Value>)> {
+    let session_id = format!("{:032x}", rand::random::<u128>());
+    let created_at = chrono::Utc::now().timestamp();
+    let mut state = SessionState::default();
+    if let (Some(kind), Some(id)) = (seed_type, seed_id) {
+        match kind {
+            "artist" => {
+                state.artists.entry(artist_key(id)).or_default().weight = 1.0;
+            }
+            "track" => {
+                if let Some(key) = track_artist_key(db, id).await {
+                    state.artists.entry(key).or_default().weight = 1.0;
+                }
+            }
+            _ => {}
+        }
+    }
+    let state_json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
+    sqlx::query(
+        "INSERT INTO live_sessions
+             (session_id, user_id, mode, seed_type, seed_id, created_at, state_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&session_id)
+    .bind(user_id)
+    .bind(mode.as_str())
+    .bind(seed_type)
+    .bind(seed_id)
+    .bind(created_at)
+    .bind(state_json)
+    .execute(db)
+    .await?;
+
+    let tracks = session_next(db, user_id, &session_id, 8)
+        .await?
+        .unwrap_or_default();
+    Ok((session_id, tracks))
+}
+
+pub async fn session_next(
+    db: &SqlitePool,
+    user_id: &str,
+    session_id: &str,
+    count: i64,
+) -> Result<Option<Vec<Value>>> {
+    let Some(mut session) = load_session(db, user_id, session_id).await? else {
+        return Ok(None);
+    };
+    let count = count.clamp(1, 50) as usize;
+    let rules = session.mode.rules();
+    let (mut local, mut ytm, starred) = session_candidates(db, &session).await;
+    let surplus = (count * 4).max(count);
+    local.truncate(surplus);
+    ytm.truncate(surplus);
+
+    let recent = session.state.history();
+    let ordered = rotate_sources(local, ytm, rules.ytm_share);
+    let picked = select_tracks(ordered, count, &Selection::default(), &recent);
+    session.state.record(&picked, ARTIST_COOLDOWN);
+    session.state.decay(Ranking::default().decay);
+    save_session(db, &session).await?;
+
+    Ok(Some(
+        picked
+            .into_iter()
+            .map(|candidate| candidate.into_json(&starred))
+            .collect(),
+    ))
+}
+
+pub async fn session_feedback(
+    db: &SqlitePool,
+    user_id: &str,
+    session_id: &str,
+    track_id: &str,
+    kind: Feedback,
+    position_ms: i64,
+) -> Result<bool> {
+    let Some(mut session) = load_session(db, user_id, session_id).await? else {
+        return Ok(false);
+    };
+    let ranking = Ranking::default();
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO live_events (session_id, track_id, kind, at_ms, position_ms)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(track_id)
+    .bind(kind.as_str())
+    .bind(at_ms)
+    .bind(position_ms)
+    .execute(db)
+    .await?;
+
+    let emitted = session.state.emitted.get(track_id).cloned();
+    let artist = match emitted.as_ref() {
+        Some(track) => Some(track.artist.clone()),
+        None => track_artist_key(db, track_id).await,
+    }
+    .unwrap_or_default();
+    let genre = emitted.and_then(|track| track.genre);
+
+    match kind {
+        Feedback::Play => {
+            session
+                .state
+                .tracks
+                .entry(track_id.to_string())
+                .or_default()
+                .plays += 1;
+        }
+        Feedback::Finish => {
+            session
+                .state
+                .tracks
+                .entry(track_id.to_string())
+                .or_default()
+                .weight += ranking.finish;
+            session
+                .state
+                .artists
+                .entry(artist.clone())
+                .or_default()
+                .weight += ranking.finish_artist;
+            session.state.skipped.remove(&artist);
+        }
+        Feedback::Skip => {
+            let track = session
+                .state
+                .tracks
+                .entry(track_id.to_string())
+                .or_default();
+            track.skips += 1;
+            track.weight -= ranking.skip_track;
+            let signal = session.state.artists.entry(artist.clone()).or_default();
+            signal.skips += 1;
+            signal.weight -= ranking.skip_artist;
+            let streak = session.state.skipped.entry(artist.clone()).or_default();
+            *streak += 1;
+            if *streak >= ranking.skip_streak_limit {
+                let until = session.state.emitted_count + ranking.exclude_emissions;
+                session.state.excluded.insert(artist.clone(), until);
+                session.state.skipped.insert(artist, 0);
+            }
+        }
+        Feedback::Like => {
+            session
+                .state
+                .tracks
+                .entry(track_id.to_string())
+                .or_default()
+                .weight += ranking.like;
+            session
+                .state
+                .artists
+                .entry(artist.clone())
+                .or_default()
+                .weight += ranking.like_artist;
+            session.state.skipped.remove(&artist);
+            if let Some(genre) = genre {
+                let key = normalise_genre(&genre);
+                *session.state.genres.entry(key.clone()).or_default() += ranking.like_artist;
+                for neighbour in neighbours_by_genre(db, &key).await {
+                    if neighbour != artist {
+                        session.state.artists.entry(neighbour).or_default().weight +=
+                            ranking.like_neighbour;
+                    }
+                }
+            }
+        }
+        Feedback::Dislike => {
+            session
+                .state
+                .tracks
+                .entry(track_id.to_string())
+                .or_default()
+                .weight -= ranking.dislike;
+            if !session.state.disliked.iter().any(|id| id == track_id) {
+                session.state.disliked.push(track_id.to_string());
+            }
+            session.state.artists.entry(artist).or_default().weight -= 1.0;
+        }
+        Feedback::Unlike => {
+            session.state.disliked.retain(|id| id != track_id);
+            session
+                .state
+                .tracks
+                .entry(track_id.to_string())
+                .or_default()
+                .weight = 0.0;
+        }
+    }
+
+    session.state.decay(ranking.decay);
+    save_session(db, &session).await?;
+    Ok(true)
 }
 
 pub async fn mixes(db: &SqlitePool, user_id: &str) -> Result<Value> {
@@ -1121,5 +1809,87 @@ mod tests {
                 .starts_with(crate::ytm::ID_PREFIX));
             assert_eq!(track["source"], "ytm");
         }
+    }
+
+    #[tokio::test]
+    async fn session_batches_never_repeat_tracks() {
+        let db = crate::db::test_pool().await;
+        for index in 0..10 {
+            seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 5).await;
+        }
+
+        let (session_id, first) = create_session(&db, "u", Mode::Mixed, None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 8);
+        let second = session_next(&db, "u", &session_id, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.len(), 8);
+
+        let first_ids: HashSet<&str> = first
+            .iter()
+            .filter_map(|track| track["id"].as_str())
+            .collect();
+        for track in &second {
+            let id = track["id"].as_str().unwrap();
+            assert!(!first_ids.contains(id), "трек повторно выдан: {id}");
+        }
+
+        let session = load_session(&db, "u", &session_id).await.unwrap().unwrap();
+        assert_eq!(session.state.emitted_count, 16);
+    }
+
+    #[tokio::test]
+    async fn three_skips_exclude_the_artist() {
+        let db = crate::db::test_pool().await;
+        for index in 0..6 {
+            seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 3).await;
+        }
+
+        let (session_id, batch) = create_session(&db, "u", Mode::Mixed, None, None)
+            .await
+            .unwrap();
+        let track_id = batch[0]["id"].as_str().unwrap().to_string();
+        let artist = artist_key(batch[0]["artist"].as_str().unwrap());
+
+        for _ in 0..3 {
+            let ok = session_feedback(&db, "u", &session_id, &track_id, Feedback::Skip, 5_000)
+                .await
+                .unwrap();
+            assert!(ok);
+        }
+        let events: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM live_events WHERE session_id = ?")
+                .bind(&session_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(events.0, 3);
+
+        let next = session_next(&db, "u", &session_id, 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!next.is_empty());
+        for track in &next {
+            let key = artist_key(track["artist"].as_str().unwrap_or_default());
+            assert_ne!(key, artist, "скипнутый артист вернулся: {track}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_session_is_not_found() {
+        let db = crate::db::test_pool().await;
+        assert!(session_next(&db, "u", "missing", 5)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            !session_feedback(&db, "u", "missing", "t0", Feedback::Skip, 0)
+                .await
+                .unwrap()
+        );
     }
 }

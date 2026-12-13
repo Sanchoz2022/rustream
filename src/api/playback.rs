@@ -140,6 +140,109 @@ pub async fn api_live_mixes(
     }
 }
 
+#[derive(Deserialize)]
+pub struct LiveSessionRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub seed: Option<LiveSeed>,
+}
+
+#[derive(Deserialize)]
+pub struct LiveSeed {
+    #[serde(rename = "type")]
+    pub seed_type: String,
+    pub id: String,
+}
+
+#[derive(Deserialize)]
+pub struct LiveFeedbackRequest {
+    pub track_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub position_ms: i64,
+}
+
+pub async fn api_live_session_create(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    payload: Option<Json<LiveSessionRequest>>,
+) -> Response {
+    let db = super::db(&state).await;
+    let request = payload.map(|Json(request)| request);
+    let mode = request
+        .as_ref()
+        .and_then(|request| request.mode.as_deref())
+        .and_then(live::Mode::parse)
+        .unwrap_or(live::Mode::Mixed);
+    let seed = request.as_ref().and_then(|request| request.seed.as_ref());
+
+    match live::create_session(
+        &db,
+        &user.user_id,
+        mode,
+        seed.map(|seed| seed.seed_type.as_str()),
+        seed.map(|seed| seed.id.as_str()),
+    )
+    .await
+    {
+        Ok((session_id, tracks)) => Json(json!({
+            "session_id": session_id,
+            "mode": mode.as_str(),
+            "tracks": tracks,
+        }))
+        .into_response(),
+        Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+pub async fn api_live_session_next(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let db = super::db(&state).await;
+    let count = params
+        .get("count")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(8);
+    match live::session_next(&db, &user.user_id, &session_id, count).await {
+        Ok(Some(tracks)) => Json(json!({ "tracks": tracks })).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "Live session not found"),
+        Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+pub async fn api_live_session_feedback(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    Path(session_id): Path<String>,
+    Json(request): Json<LiveFeedbackRequest>,
+) -> Response {
+    let db = super::db(&state).await;
+    let Some(kind) = live::Feedback::parse(&request.kind) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown feedback kind: {}", request.kind),
+        );
+    };
+    match live::session_feedback(
+        &db,
+        &user.user_id,
+        &session_id,
+        &request.track_id,
+        kind,
+        request.position_ms,
+    )
+    .await
+    {
+        Ok(true) => Json(json!({ "status": "ok" })).into_response(),
+        Ok(false) => fail(StatusCode::NOT_FOUND, "Live session not found"),
+        Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 pub async fn api_lastfm_connect(
     State(state): State<Arc<RwLock<AppState>>>,
     Extension(user): Extension<AuthUser>,
