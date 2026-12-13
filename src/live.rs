@@ -684,6 +684,48 @@ impl SourcePlan {
     }
 }
 
+/// Доли режима с переопределением из `[live.<mode>]`: незаданное поле
+/// остаётся дефолтным.
+fn plan_for(mode: Mode, live: Option<&crate::config::LiveConfig>) -> SourcePlan {
+    let mut plan = SourcePlan::for_mode(mode);
+    if let Some(shares) = live.and_then(|live| live.shares(mode.as_str())) {
+        if let Some(value) = shares.library {
+            plan.library = value.max(0.0);
+        }
+        if let Some(value) = shares.forgotten {
+            plan.forgotten = value.max(0.0);
+        }
+        if let Some(value) = shares.ytm_radio {
+            plan.ytm_radio = value.max(0.0);
+        }
+        if let Some(value) = shares.listenbrainz {
+            plan.listenbrainz = value.max(0.0);
+        }
+        if let Some(value) = shares.explore {
+            plan.explore = value.max(0.0);
+        }
+    }
+    plan
+}
+
+/// Терпимость режима к скипам: familiar расстаётся с артистом быстро,
+/// discover — только если скипают настойчиво.
+fn ranking_for(mode: Mode) -> Ranking {
+    let mut ranking = Ranking::default();
+    match mode {
+        Mode::Familiar => {
+            ranking.skip_streak_limit = 2;
+            ranking.exclude_emissions = 30;
+        }
+        Mode::Discover => {
+            ranking.skip_streak_limit = 4;
+            ranking.exclude_emissions = 10;
+        }
+        Mode::Mixed | Mode::Popular => {}
+    }
+    ranking
+}
+
 #[derive(Default)]
 struct SourcePool {
     library: Vec<Candidate>,
@@ -1560,11 +1602,17 @@ pub async fn session_next(
     let (mut pool, starred) = session_candidates(db, &session, app).await;
     pool.truncate((count * 4).max(count));
 
+    let ranking = ranking_for(session.mode);
+    let live = match app {
+        Some(app) => Some(app.read().await.config.live.clone()),
+        None => None,
+    };
+    let plan = plan_for(session.mode, live.as_ref());
     let recent = session.state.history();
-    let ordered = rotate_weighted(pool.weighted(&SourcePlan::for_mode(session.mode)));
+    let ordered = rotate_weighted(pool.weighted(&plan));
     let picked = select_tracks(ordered, count, &Selection::default(), &recent);
     session.state.record(&picked, ARTIST_COOLDOWN);
-    session.state.decay(Ranking::default().decay);
+    session.state.decay(ranking.decay);
     save_session(db, &session).await?;
 
     Ok(Some(
@@ -1586,7 +1634,7 @@ pub async fn session_feedback(
     let Some(mut session) = load_session(db, user_id, session_id).await? else {
         return Ok(false);
     };
-    let ranking = Ranking::default();
+    let ranking = ranking_for(session.mode);
     let at_ms = chrono::Utc::now().timestamp_millis();
     sqlx::query(
         "INSERT INTO live_events (session_id, track_id, kind, at_ms, position_ms)
@@ -1700,6 +1748,22 @@ pub async fn session_feedback(
     }
 
     session.state.decay(ranking.decay);
+    save_session(db, &session).await?;
+    Ok(true)
+}
+
+/// Переключение режима на ходу: состояние (веса, кулдаун) сохраняется,
+/// меняются только доли источников и терпимость к скипам.
+pub async fn set_session_mode(
+    db: &SqlitePool,
+    user_id: &str,
+    session_id: &str,
+    mode: Mode,
+) -> Result<bool> {
+    let Some(mut session) = load_session(db, user_id, session_id).await? else {
+        return Ok(false);
+    };
+    session.mode = mode;
     save_session(db, &session).await?;
     Ok(true)
 }
@@ -2288,6 +2352,75 @@ mod tests {
                 "source": "ytm",
             })),
         }
+    }
+
+    #[tokio::test]
+    async fn discover_hides_artists_played_this_quarter() {
+        let db = crate::db::test_pool().await;
+        seed_artist(&db, "a1", "Alpha", 5).await;
+        seed_artist(&db, "a2", "Beta", 5).await;
+        seed_artist(&db, "a3", "Gamma", 5).await;
+        let now = chrono::Utc::now().timestamp();
+        for index in 0..3 {
+            seed_play(
+                &db,
+                "u",
+                &format!("a1{index}"),
+                1,
+                180000,
+                now - index * 3600,
+            )
+            .await;
+        }
+
+        let (_session_id, batch) = create_session(&db, "u", Mode::Discover, None, None, None)
+            .await
+            .unwrap();
+        assert!(!batch.is_empty());
+        for track in &batch {
+            let key = artist_key(track["artist"].as_str().unwrap_or_default());
+            assert_ne!(key, "alpha", "discover вернул заслушанного артиста");
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_switches_and_persists() {
+        let db = crate::db::test_pool().await;
+        seed_artist(&db, "a1", "Alpha", 5).await;
+        seed_artist(&db, "a2", "Beta", 5).await;
+
+        let (session_id, _batch) = create_session(&db, "u", Mode::Mixed, None, None, None)
+            .await
+            .unwrap();
+        assert!(set_session_mode(&db, "u", &session_id, Mode::Discover)
+            .await
+            .unwrap());
+        let session = load_session(&db, "u", &session_id).await.unwrap().unwrap();
+        assert_eq!(session.mode, Mode::Discover);
+        assert!(!set_session_mode(&db, "u", "missing", Mode::Familiar)
+            .await
+            .unwrap());
+    }
+
+    #[test]
+    fn config_overrides_and_mode_tolerance() {
+        let live = crate::config::LiveConfig {
+            discover: Some(crate::config::LiveShares {
+                library: Some(0.6),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = plan_for(Mode::Discover, Some(&live));
+        assert_eq!(plan.library, 0.6);
+        assert_eq!(plan.ytm_radio, 0.3, "незаданная доля остаётся дефолтной");
+
+        assert_eq!(ranking_for(Mode::Familiar).skip_streak_limit, 2);
+        assert_eq!(ranking_for(Mode::Discover).skip_streak_limit, 4);
+        assert_eq!(
+            ranking_for(Mode::Mixed).skip_streak_limit,
+            Ranking::default().skip_streak_limit
+        );
     }
 
     #[test]

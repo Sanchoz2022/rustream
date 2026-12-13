@@ -170,11 +170,21 @@ pub async fn api_live_session_create(
 ) -> Response {
     let db = super::db(&state).await;
     let request = payload.map(|Json(request)| request);
-    let mode = request
+    let requested = request
         .as_ref()
         .and_then(|request| request.mode.as_deref())
-        .and_then(live::Mode::parse)
-        .unwrap_or(live::Mode::Mixed);
+        .and_then(live::Mode::parse);
+    let default_mode = live::Mode::parse(
+        &state
+            .read()
+            .await
+            .config
+            .live
+            .default_mode
+            .clone()
+            .unwrap_or_default(),
+    );
+    let mode = requested.or(default_mode).unwrap_or(live::Mode::Mixed);
     let seed = request.as_ref().and_then(|request| request.seed.as_ref());
 
     match live::create_session(
@@ -239,6 +249,31 @@ pub async fn api_live_session_feedback(
     .await
     {
         Ok(true) => Json(json!({ "status": "ok" })).into_response(),
+        Ok(false) => fail(StatusCode::NOT_FOUND, "Live session not found"),
+        Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LiveModeRequest {
+    pub mode: String,
+}
+
+pub async fn api_live_session_mode(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Extension(user): Extension<AuthUser>,
+    Path(session_id): Path<String>,
+    Json(request): Json<LiveModeRequest>,
+) -> Response {
+    let Some(mode) = live::Mode::parse(&request.mode) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown live mode: {}", request.mode),
+        );
+    };
+    let db = super::db(&state).await;
+    match live::set_session_mode(&db, &user.user_id, &session_id, mode).await {
+        Ok(true) => Json(json!({ "status": "ok", "mode": mode.as_str() })).into_response(),
         Ok(false) => fail(StatusCode::NOT_FOUND, "Live session not found"),
         Err(error) => fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }

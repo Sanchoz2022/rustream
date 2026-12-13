@@ -56,6 +56,51 @@ pub struct Config {
     /// запуск обычно стоит один запрос к библиотеке. 0 отключает сверку.
     #[serde(default = "default_ytm_sync_secs")]
     pub ytm_sync_secs: u64,
+    /// Настройки волны Live: режим по умолчанию и доли источников.
+    #[serde(default)]
+    pub live: LiveConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveConfig {
+    /// Режим по умолчанию для новых сессий волны.
+    #[serde(default)]
+    pub default_mode: Option<String>,
+    #[serde(default)]
+    pub familiar: Option<LiveShares>,
+    #[serde(default)]
+    pub mixed: Option<LiveShares>,
+    #[serde(default)]
+    pub discover: Option<LiveShares>,
+    #[serde(default)]
+    pub popular: Option<LiveShares>,
+}
+
+impl LiveConfig {
+    pub fn shares(&self, mode: &str) -> Option<&LiveShares> {
+        match mode {
+            "familiar" => self.familiar.as_ref(),
+            "mixed" => self.mixed.as_ref(),
+            "discover" => self.discover.as_ref(),
+            "popular" => self.popular.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Доли источников волны; незаданное поле остаётся дефолтным.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveShares {
+    #[serde(default)]
+    pub library: Option<f64>,
+    #[serde(default)]
+    pub forgotten: Option<f64>,
+    #[serde(default)]
+    pub ytm_radio: Option<f64>,
+    #[serde(default)]
+    pub listenbrainz: Option<f64>,
+    #[serde(default)]
+    pub explore: Option<f64>,
 }
 
 fn default_ytm_sync_secs() -> u64 {
@@ -120,6 +165,7 @@ impl Default for Config {
             recs_refresh_hours: default_recs_refresh_hours(),
             scrobble_sync_secs: default_scrobble_sync_secs(),
             ytm_sync_secs: default_ytm_sync_secs(),
+            live: LiveConfig::default(),
         }
     }
 }

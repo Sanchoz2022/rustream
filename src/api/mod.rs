@@ -112,6 +112,10 @@ pub fn protected_routes() -> Router<Arc<RwLock<AppState>>> {
             "/api/live/session/:session_id/feedback",
             post(playback::api_live_session_feedback),
         )
+        .route(
+            "/api/live/session/:session_id/mode",
+            post(playback::api_live_session_mode),
+        )
         .route("/api/lastfm/connect", get(playback::api_lastfm_connect))
         .route("/api/lastfm/complete", post(playback::api_lastfm_complete))
 }
