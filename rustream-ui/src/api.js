@@ -251,9 +251,10 @@ export function updatePlay(playId, positionMs, completed = false) {
   });
 }
 
-export async function createLiveSession(mode, count = 20) {
+export async function createLiveSession(mode, count = 20, seed = null) {
   const body = { count };
   if (mode) body.mode = mode;
+  if (seed?.id) body.seed = { type: seed.type || 'track', id: seed.id };
   const data = await jsonFetch('/api/live/session', {
     method: 'POST',
     body: JSON.stringify(body),

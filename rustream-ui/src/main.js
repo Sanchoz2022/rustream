@@ -2218,7 +2218,12 @@ player.addEventListener('track', preloadLiveQueue);
 async function startLive() {
   try {
     toast('Собираю персональный поток…');
-    const session = await api.createLiveSession(undefined, LIVE_REFILL.batch);
+    const anchor = player.queue[player.index];
+    const session = await api.createLiveSession(
+      undefined,
+      LIVE_REFILL.batch,
+      anchor ? { type: 'track', id: anchor.id } : null,
+    );
     if (!session.tracks.length) return toast('В библиотеке пока нет треков', 'warn');
     setLiveMode(true);
     state.liveSessionId = session.sessionId;

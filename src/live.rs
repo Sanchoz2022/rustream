@@ -736,13 +736,14 @@ struct SourcePool {
 }
 
 impl SourcePool {
-    fn weighted(self, plan: &SourcePlan) -> Vec<(Vec<Candidate>, f64)> {
+    /// Источники с долями и семьями для chain_tracks.
+    fn chained(self, plan: &SourcePlan) -> Vec<(Vec<Candidate>, f64, Family)> {
         vec![
-            (self.library, plan.library),
-            (self.forgotten, plan.forgotten),
-            (self.ytm_radio, plan.ytm_radio),
-            (self.listenbrainz, plan.listenbrainz),
-            (self.explore, plan.explore),
+            (self.ytm_radio, plan.ytm_radio, Family::Radio),
+            (self.listenbrainz, plan.listenbrainz, Family::Similar),
+            (self.library, plan.library, Family::Library),
+            (self.forgotten, plan.forgotten, Family::Forgotten),
+            (self.explore, plan.explore, Family::Explore),
         ]
     }
 
@@ -812,6 +813,227 @@ fn rotate_weighted(sources: Vec<(Vec<Candidate>, f64)>) -> Vec<Candidate> {
         }
     }
     ordered
+}
+
+/// Семья источника: кандидаты одной семьи собраны вокруг одного сида или
+/// одного круга артистов, поэтому поток предпочитает не выпрыгивать из неё.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Family {
+    Radio,
+    Similar,
+    Library,
+    Forgotten,
+    Explore,
+}
+
+/// Бонусы непрерывности — в тех же единицах, что и score кандидата.
+const SAME_ARTIST_BONUS: f64 = 3.0;
+const SAME_GENRE_BONUS: f64 = 2.0;
+const SAME_FAMILY_BONUS: f64 = 1.2;
+/// Вес обычного score рядом с близостью: любимое перевешивает экзотику того же
+/// жанра, но не разрывает поток ради случайного трека.
+const CHAIN_SCORE: f64 = 0.12;
+/// Источник сверх своей квоты уступает любому, кто ещё в квоте, но не выпадает
+/// совсем — иначе короткая порция не набиралась бы.
+const QUOTA_PENALTY: f64 = 10.0;
+/// Сколько подряд выбранных треков держат один жанр: после трёх бонус гаснет,
+/// и поток уходит в соседний жанр — микс без однообразия.
+const MAX_GENRE_RUN: usize = 3;
+/// Толчок в сторону после затянувшегося жанра: перевешивает гаснущий бонус
+/// соседнего жанра, чтобы поток не залипал.
+const DIFFERENT_GENRE_BONUS: f64 = 0.6;
+
+struct Lane {
+    queue: VecDeque<Candidate>,
+    family: Family,
+    share: f64,
+    quota: usize,
+}
+
+/// Место в потоке: артист, жанр и семья последнего выданного трека.
+#[derive(Default, Clone)]
+struct StreamPos {
+    artist: Option<String>,
+    genre: Option<String>,
+    family: Option<Family>,
+    /// Сколько подряд треков уже держат `genre`.
+    genre_run: usize,
+}
+
+impl StreamPos {
+    /// Насколько трек продолжает предыдущий. Ноль — поток прыгает.
+    fn proximity(&self, candidate: &Candidate, family: Family) -> f64 {
+        let mut bonus = 0.0;
+        if let Some(artist) = self.artist.as_deref() {
+            if candidate.artist_key == artist {
+                bonus += SAME_ARTIST_BONUS;
+            }
+        }
+        if let (Some(genre), Some(other)) = (self.genre.as_deref(), candidate.genre.as_deref()) {
+            if genre == other {
+                if self.genre_run < MAX_GENRE_RUN {
+                    let decay = 1.0 - self.genre_run as f64 / MAX_GENRE_RUN as f64;
+                    bonus += SAME_GENRE_BONUS * decay;
+                }
+            } else if self.genre_run >= MAX_GENRE_RUN {
+                bonus += DIFFERENT_GENRE_BONUS;
+            }
+        }
+        if self.family == Some(family) {
+            bonus += SAME_FAMILY_BONUS;
+        }
+        bonus
+    }
+
+    fn advance(&mut self, candidate: &Candidate, family: Family) {
+        self.genre_run = match (&self.genre, &candidate.genre) {
+            (Some(previous), Some(next)) if previous == next => self.genre_run + 1,
+            _ => 0,
+        };
+        self.artist = Some(candidate.artist_key.clone());
+        self.genre = candidate.genre.clone();
+        self.family = Some(family);
+    }
+}
+
+/// Квоты порции: доля источника × count, остаток от округления — по большей
+/// дробной части, но не больше, чем у источника есть треков.
+fn assign_quotas(lanes: &mut [Lane], count: usize) {
+    let total: f64 = lanes.iter().map(|lane| lane.share).sum();
+    if total <= 0.0 || count == 0 {
+        return;
+    }
+    let mut assigned = 0usize;
+    let mut fractions: Vec<(usize, f64)> = Vec::with_capacity(lanes.len());
+    for (index, lane) in lanes.iter_mut().enumerate() {
+        let exact = lane.share / total * count as f64;
+        let base = exact.floor() as usize;
+        lane.quota = base.min(lane.queue.len());
+        assigned += lane.quota;
+        fractions.push((index, exact - base as f64));
+    }
+    fractions.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (index, _) in fractions {
+        if assigned >= count {
+            break;
+        }
+        if lanes[index].quota < lanes[index].queue.len() {
+            lanes[index].quota += 1;
+            assigned += 1;
+        }
+    }
+}
+
+/// Поток вместо круга источников: доли режима задают, сколько треков даёт
+/// каждый источник за порцию, а порядок выбирается жадно — каждый следующий
+/// трек ближе к предыдущему по артисту, жанру и семье.
+fn chain_tracks(
+    sources: Vec<(Vec<Candidate>, f64, Family)>,
+    count: usize,
+    opts: &Selection,
+    recent: &[RecentTrack],
+    anchor: &StreamPos,
+) -> Vec<Candidate> {
+    let mut lanes: Vec<Lane> = sources
+        .into_iter()
+        .filter(|(list, share, _)| !list.is_empty() && *share > 0.0)
+        .map(|(list, share, family)| Lane {
+            queue: VecDeque::from(list),
+            family,
+            share,
+            quota: 0,
+        })
+        .collect();
+    assign_quotas(&mut lanes, count);
+
+    let mut window: VecDeque<String> = recent
+        .iter()
+        .take(opts.cooldown)
+        .map(|track| track.artist_key.clone())
+        .collect();
+    let mut seen: HashSet<String> = recent
+        .iter()
+        .take(opts.cooldown)
+        .map(|track| track.track_key.clone())
+        .collect();
+
+    let mut pos = anchor.clone();
+    let mut picked: Vec<Candidate> = Vec::with_capacity(count);
+    while picked.len() < count {
+        let mut best: Option<(usize, usize, f64)> = None;
+        for (lane_index, lane) in lanes.iter().enumerate() {
+            let in_quota = lane.quota > 0;
+            for (offset, candidate) in lane.queue.iter().enumerate() {
+                if seen.contains(&candidate.track_key) {
+                    continue;
+                }
+                if !accept(candidate, &window, &picked, opts) {
+                    continue;
+                }
+                let mut priority =
+                    pos.proximity(candidate, lane.family) + candidate.score * CHAIN_SCORE;
+                if !in_quota {
+                    priority -= QUOTA_PENALTY;
+                }
+                if best
+                    .map(|(_, _, current)| priority > current)
+                    .unwrap_or(true)
+                {
+                    best = Some((lane_index, offset, priority));
+                }
+            }
+        }
+        let Some((lane_index, offset, _)) = best else {
+            break;
+        };
+        let lane = &mut lanes[lane_index];
+        let Some(candidate) = lane.queue.remove(offset) else {
+            break;
+        };
+        if lane.quota > 0 {
+            lane.quota -= 1;
+        }
+        let family = lane.family;
+        pos.advance(&candidate, family);
+        accept_candidate(&mut picked, &mut window, &mut seen, candidate, opts);
+    }
+
+    if picked.len() < count {
+        // Квоты кончились или материал держит кулдаун: добираем лучшим из
+        // оставшегося, не оставляя порцию короткой.
+        let mut rest: Vec<(Candidate, Family)> = lanes
+            .into_iter()
+            .flat_map(|lane| {
+                let family = lane.family;
+                lane.queue
+                    .into_iter()
+                    .map(move |candidate| (candidate, family))
+            })
+            .collect();
+        rest.sort_by(|a, b| {
+            let left = pos.proximity(&a.0, a.1) + a.0.score * CHAIN_SCORE;
+            let right = pos.proximity(&b.0, b.1) + b.0.score * CHAIN_SCORE;
+            right
+                .partial_cmp(&left)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (candidate, family) in rest {
+            if picked.len() >= count {
+                break;
+            }
+            if seen.contains(&candidate.track_key) {
+                continue;
+            }
+            pos.advance(&candidate, family);
+            accept_candidate(&mut picked, &mut window, &mut seen, candidate, opts);
+        }
+    }
+    picked
 }
 
 /// «Забытое любимое»: часто слушали или отметили, но не включали ≥60 дней.
@@ -942,23 +1164,60 @@ async fn candidate_by_id(
 
 /// Радио YouTube Music от недавно дослушанных треков. Сеть может не ответить —
 /// тогда источник молча выпадает, а его доля уходит остальным.
+/// Свежие треки артиста сида в теневой БД: первый из них становится зерном
+/// радио, поэтому поток идёт от того, что играет, а не от истории недели.
+async fn seed_artist_videos(db: &SqlitePool, seed: &str) -> Vec<(String,)> {
+    let names: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT artist FROM ytm_tracks")
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    let names: Vec<String> = names
+        .into_iter()
+        .map(|(name,)| name)
+        .filter(|name| artist_key(name) == seed)
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let placeholders = vec!["?"; names.len()].join(",");
+    let sql = format!(
+        "SELECT '{}' || video_id FROM ytm_tracks WHERE artist IN ({placeholders})
+         ORDER BY last_used_at DESC, video_id LIMIT 2",
+        crate::ytm::ID_PREFIX
+    );
+    let mut query = sqlx::query_as::<_, (String,)>(&sql);
+    for name in &names {
+        query = query.bind(name);
+    }
+    query.fetch_all(db).await.unwrap_or_default()
+}
+
 async fn radio_source(
     app: &Arc<RwLock<crate::AppState>>,
     db: &SqlitePool,
     user_id: &str,
     starred: &HashSet<String>,
     ranking: &Ranking,
+    seed: Option<&str>,
 ) -> Vec<Candidate> {
-    let seeds: Vec<(String,)> = sqlx::query_as(
-        "SELECT track_id FROM plays
-         WHERE user_id = ? AND completed = 1 AND track_id LIKE ?
-         ORDER BY started_at DESC LIMIT 5",
-    )
-    .bind(user_id)
-    .bind(format!("{}%", crate::ytm::ID_PREFIX))
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
+    // Радио от артиста сида продолжает то, что играет; история — запасной
+    // вариант, когда сида нет или у него нет треков в теневой БД.
+    let mut seeds: Vec<(String,)> = match seed {
+        Some(seed) => seed_artist_videos(db, seed).await,
+        None => Vec::new(),
+    };
+    if seeds.is_empty() {
+        seeds = sqlx::query_as(
+            "SELECT track_id FROM plays
+             WHERE user_id = ? AND completed = 1 AND track_id LIKE ?
+             ORDER BY started_at DESC LIMIT 5",
+        )
+        .bind(user_id)
+        .bind(format!("{}%", crate::ytm::ID_PREFIX))
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    }
 
     let ytm = app.read().await.ytm.clone();
     let mut out = Vec::new();
@@ -1000,8 +1259,9 @@ fn top_profile_artist(profile: &Profile, now: i64) -> Option<String> {
         .map(|(key, _)| key.clone())
 }
 
-/// Похожие треки ListenBrainz от любимого артиста профиля. Без токена или при
-/// ошибке сети источник просто отсутствует.
+/// Похожие треки ListenBrainz от артиста сида, иначе от любимого артиста
+/// профиля. Без токена или при ошибке сети источник просто отсутствует.
+#[allow(clippy::too_many_arguments)]
 async fn listenbrainz_source(
     app: &Arc<RwLock<crate::AppState>>,
     db: &SqlitePool,
@@ -1010,9 +1270,14 @@ async fn listenbrainz_source(
     starred: &HashSet<String>,
     ranking: &Ranking,
     now: i64,
+    seed: Option<&str>,
 ) -> Vec<Candidate> {
-    let Some(seed) = top_profile_artist(profile, now) else {
-        return Vec::new();
+    let seed = match seed {
+        Some(seed) => seed.to_string(),
+        None => match top_profile_artist(profile, now) {
+            Some(artist) => artist,
+            None => return Vec::new(),
+        },
     };
     let similar = tokio::time::timeout(
         Duration::from_secs(6),
@@ -1417,6 +1682,9 @@ pub struct SessionState {
     pub disliked: Vec<String>,
     #[serde(default)]
     pub emitted_count: usize,
+    /// Жанр последнего выданного трека — якорь потока для следующей порции.
+    #[serde(default)]
+    pub last_genre: Option<String>,
 }
 
 impl SessionState {
@@ -1491,6 +1759,13 @@ impl SessionState {
                 self.queue.remove(0);
             }
             self.emitted_count += 1;
+        }
+        if let Some(genre) = picked
+            .iter()
+            .rev()
+            .find_map(|candidate| candidate.genre.clone())
+        {
+            self.last_genre = Some(genre);
         }
         if self.seen.len() > 2000 {
             let excess = self.seen.len() - 2000;
@@ -1625,6 +1900,7 @@ fn rank_session(
     rules: &ModeRules,
     seen: &HashSet<String>,
     seed: Option<&str>,
+    seed_genre: Option<&str>,
 ) {
     candidates.retain(|candidate| {
         !state.is_excluded(&candidate.artist_key)
@@ -1639,6 +1915,13 @@ fn rank_session(
         if Some(candidate.artist_key.as_str()) == seed {
             candidate.score += ranking.artist * rules.profile_weight;
         }
+        // Жанр сида переживает обрезку пула: иначе в порции остаются треки
+        // любых жанров и поток начинается с прыжка.
+        if let (Some(wanted), Some(genre)) = (seed_genre, candidate.genre.as_deref()) {
+            if wanted == genre {
+                candidate.score += SAME_GENRE_BONUS;
+            }
+        }
     }
     candidates.sort_by(|a, b| {
         b.score
@@ -1651,7 +1934,7 @@ async fn session_candidates(
     db: &SqlitePool,
     session: &LiveSession,
     app: Option<&Arc<RwLock<crate::AppState>>>,
-) -> (SourcePool, HashSet<String>) {
+) -> (SourcePool, HashSet<String>, StreamPos) {
     let now = chrono::Utc::now().timestamp();
     let ranking = Ranking::default();
     let rules = session.mode.rules();
@@ -1665,6 +1948,15 @@ async fn session_candidates(
     let mut ytm = ytm_candidates(db, &profile, &starred, &disliked, &ranking, now).await;
     let seen: HashSet<String> = session.state.seen.iter().cloned().collect();
     let seed = session_seed_artist(db, session).await;
+    let seed_genre = session
+        .seed_id
+        .as_deref()
+        .and_then(|id| genres.get(id).cloned());
+    let anchor = StreamPos {
+        artist: seed.clone(),
+        genre: seed_genre.clone(),
+        ..StreamPos::default()
+    };
 
     if rules.discover {
         let cutoff = now - 90 * 86_400;
@@ -1685,6 +1977,7 @@ async fn session_candidates(
         &rules,
         &seen,
         seed.as_deref(),
+        seed_genre.as_deref(),
     );
     rank_session(
         &mut ytm,
@@ -1693,13 +1986,31 @@ async fn session_candidates(
         &rules,
         &seen,
         seed.as_deref(),
+        seed_genre.as_deref(),
     );
 
     let mut pool = split_sources(local, ytm, &profile, &starred, now);
     if let Some(app) = app {
-        let mut radio = radio_source(app, db, &session.user_id, &starred, &ranking).await;
-        let mut similar =
-            listenbrainz_source(app, db, &session.user_id, &profile, &starred, &ranking, now).await;
+        let mut radio = radio_source(
+            app,
+            db,
+            &session.user_id,
+            &starred,
+            &ranking,
+            seed.as_deref(),
+        )
+        .await;
+        let mut similar = listenbrainz_source(
+            app,
+            db,
+            &session.user_id,
+            &profile,
+            &starred,
+            &ranking,
+            now,
+            seed.as_deref(),
+        )
+        .await;
         rank_session(
             &mut radio,
             &session.state,
@@ -1707,6 +2018,7 @@ async fn session_candidates(
             &rules,
             &seen,
             seed.as_deref(),
+            seed_genre.as_deref(),
         );
         rank_session(
             &mut similar,
@@ -1715,12 +2027,13 @@ async fn session_candidates(
             &rules,
             &seen,
             seed.as_deref(),
+            seed_genre.as_deref(),
         );
         pool.ytm_radio = radio;
         pool.listenbrainz = similar;
     }
     pool.dedupe();
-    (pool, starred)
+    (pool, starred, anchor)
 }
 
 /// Артист сида: волна от трека или от исполнителя остаётся к нему привязанной,
@@ -1798,7 +2111,7 @@ pub async fn session_next(
         return Ok(None);
     };
     let count = count.clamp(1, MAX_BATCH) as usize;
-    let (mut pool, starred) = session_candidates(db, &session, app).await;
+    let (mut pool, starred, anchor) = session_candidates(db, &session, app).await;
     pool.truncate((count * 4).max(count));
 
     let ranking = ranking_for(session.mode);
@@ -1808,8 +2121,17 @@ pub async fn session_next(
     };
     let plan = plan_for(session.mode, live.as_ref());
     let recent = session.state.history();
-    let ordered = rotate_weighted(pool.weighted(&plan));
-    let picked = select_tracks(ordered, count, &Selection::default(), &recent);
+    // Якорь потока — последний выданный трек: следующий выбирается рядом с ним.
+    let anchor = match recent.first() {
+        Some(last) => StreamPos {
+            artist: Some(last.artist_key.clone()),
+            genre: session.state.last_genre.clone(),
+            ..StreamPos::default()
+        },
+        None => anchor,
+    };
+    let sources = pool.chained(&plan);
+    let picked = chain_tracks(sources, count, &Selection::default(), &recent, &anchor);
     session.state.record(&picked, ARTIST_COOLDOWN);
     session.state.decay(ranking.decay);
     save_session(db, &session).await?;
@@ -2483,6 +2805,99 @@ mod tests {
 
         let session = load_session(&db, "u", &session_id).await.unwrap().unwrap();
         assert_eq!(session.state.emitted_count, 16);
+    }
+
+    /// Поток начинается с сида и не перескакивает в чужой жанр: соседние
+    /// треки держатся жанра играющего, а не чередуются по источникам.
+    #[tokio::test]
+    async fn stream_starts_in_the_seed_genre() {
+        let db = crate::db::test_pool().await;
+        for index in 0..4 {
+            seed_artist(&db, &format!("phonk{index}"), &format!("Phonk {index}"), 6).await;
+            set_genre(&db, &format!("phonk{index}"), "phonk").await;
+        }
+        for index in 0..8 {
+            seed_artist(&db, &format!("pop{index}"), &format!("Pop {index}"), 6).await;
+            set_genre(&db, &format!("pop{index}"), "pop").await;
+        }
+
+        let (_, first) = create_session(
+            &db,
+            "u",
+            Mode::Mixed,
+            8,
+            Some("track"),
+            Some("phonk00"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 8, "порция короче запрошенной");
+        let artists: Vec<String> = first
+            .iter()
+            .map(|track| track["artist"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            artists[0], "Phonk 0",
+            "поток начался не с сида: {artists:?}"
+        );
+        assert!(
+            artists
+                .iter()
+                .take(3)
+                .all(|artist| artist.starts_with("Phonk ")),
+            "поток прыгнул в чужой жанр сразу: {artists:?}"
+        );
+        assert!(
+            artists[3].starts_with("Pop "),
+            "после трёх треков жанра поток не дрейфует: {artists:?}"
+        );
+    }
+
+    /// Зерно радио — свежие треки артиста сида, а не история профиля.
+    #[tokio::test]
+    async fn seed_artist_videos_takes_the_freshest_tracks_of_the_seed() {
+        let db = crate::db::test_pool().await;
+        for (video_id, artist, used_at) in [
+            ("v1", "Нагарт", 10),
+            ("v2", "Нагарт", 40),
+            ("v3", "Другой", 30),
+        ] {
+            sqlx::query(
+                "INSERT INTO ytm_tracks (video_id, title, artist, created_at, last_used_at)
+                 VALUES (?, 'трек', ?, 0, ?)",
+            )
+            .bind(video_id)
+            .bind(artist)
+            .bind(used_at)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        let ids: Vec<String> = seed_artist_videos(&db, &artist_key("Нагарт"))
+            .await
+            .into_iter()
+            .map(|(id,)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("{}v2", crate::ytm::ID_PREFIX),
+                format!("{}v1", crate::ytm::ID_PREFIX)
+            ],
+            "радио должно начинаться с самого свежего трека артиста сида"
+        );
+        assert!(seed_artist_videos(&db, "нет такого").await.is_empty());
+    }
+
+    async fn set_genre(db: &SqlitePool, artist_id: &str, genre: &str) {
+        sqlx::query("UPDATE albums SET genre = ? WHERE artist_id = ?")
+            .bind(genre)
+            .bind(artist_id)
+            .execute(db)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
