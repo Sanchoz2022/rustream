@@ -1086,6 +1086,29 @@ textarea.input {
   color: var(--error);
 }
 
+.field .req {
+  color: var(--error);
+}
+
+.field-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--error);
+}
+
+.field-error:empty {
+  display: none;
+}
+
+.input.invalid,
+.input.invalid:focus {
+  border-color: var(--error);
+}
+
+.input.invalid:focus {
+  box-shadow: inset 0 0 0 2px var(--error);
+}
+
 .switch {
   position: relative;
   display: inline-block;

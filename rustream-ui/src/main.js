@@ -135,7 +135,7 @@ root.innerHTML = `
         <div class="pb-artist" id="pb-artist">Выберите трек</div>
       </div>
       <button class="icon-btn like-btn" id="pb-like" data-action="like-current" title="В избранное">${icon('heartOutline')}</button>
-      <button class="icon-btn dislike-btn" id="pb-dislike" data-action="dislike-current" title="Не нравится">${icon('thumbDown')}</button>
+      <button class="icon-btn dislike-btn" id="pb-dislike" data-action="dislike-current" title="Не нравится">${icon('thumbDownOutline')}</button>
     </div>
 
     <div class="pb-center">
@@ -246,25 +246,28 @@ root.innerHTML = `
       <div id="auth-register-view" hidden>
         <h1>Создать аккаунт</h1>
         <p class="muted" id="register-invite-hint">Вставьте код приглашения от администратора.</p>
-        <form id="register-form" autocomplete="on">
+        <form id="register-form" autocomplete="on" novalidate>
           <label class="field">
-            <span>Код приглашения</span>
-            <input class="input" id="register-invite" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+            <span>Код приглашения <span class="req" aria-hidden="true">*</span></span>
+            <input class="input" id="register-invite" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="register-invite-error" />
+            <small class="field-error" id="register-invite-error" role="alert"></small>
           </label>
           <label class="field">
-            <span>Имя пользователя</span>
-            <input class="input" id="register-username" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" required />
+            <span>Имя пользователя <span class="req" aria-hidden="true">*</span></span>
+            <input class="input" id="register-username" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" required aria-describedby="register-username-error" />
+            <small class="field-error" id="register-username-error" role="alert"></small>
           </label>
           <label class="field">
             <span>Как вас зовут</span>
             <input class="input" id="register-display" placeholder="Необязательно" />
           </label>
           <label class="field">
-            <span>Пароль</span>
+            <span>Пароль <span class="req" aria-hidden="true">*</span></span>
             <span class="input-wrap">
-              <input class="input" id="register-password" type="password" autocomplete="new-password" minlength="6" required />
+              <input class="input" id="register-password" type="password" autocomplete="new-password" minlength="6" required aria-describedby="register-password-error" />
               <button class="reveal-btn" type="button" data-action="toggle-password" data-target="register-password" aria-label="Показать пароль">${icon('eye')}</button>
             </span>
+            <small class="field-error" id="register-password-error" role="alert"></small>
           </label>
           <button class="btn primary full" type="submit" id="register-submit">${icon('sparkle')} Зарегистрироваться</button>
           <p class="auth-error" id="register-error" role="alert"></p>
@@ -325,6 +328,13 @@ function coverHtml(id, { size = 400, alt = '', className = '' } = {}) {
     <span class="cover-fallback">${icon('music')}</span>
     ${id ? `<img src="${api.coverUrl(id, size)}" alt="${esc(alt)}" loading="lazy" decoding="async" />` : ''}
   </span>`;
+}
+
+function artistCoverHtml(artist, opts = {}) {
+  if (artist.id === 'ytm') {
+    return `<span class="cover"><span class="cover-fallback">${icon('ytm')}</span></span>`;
+  }
+  return coverHtml(artist.coverArt || artist.id, opts);
 }
 
 function toast(message, kind = 'info') {
@@ -392,7 +402,7 @@ function albumCard(album) {
 
 function artistCard(artist) {
   return `<article class="card artist-card" data-action="open" data-href="#/artist/${artist.id}" tabindex="0">
-    <div class="card-cover round">${coverHtml(artist.coverArt || artist.id, { alt: artist.name })}</div>
+    <div class="card-cover round">${artistCoverHtml(artist, { alt: artist.name })}</div>
     <div class="card-body">
       <div class="card-title">${esc(artist.name)}</div>
       <div class="card-sub">${artist.albumCount ?? 0} ${plural(artist.albumCount ?? 0, 'альбом', 'альбома', 'альбомов')}</div>
@@ -437,7 +447,7 @@ function trackRow(track, index, { showAlbum = true, showCover = false, playlistI
     ${sourceBadge(track)}
     <span class="track-duration">${formatTime(track.duration)}</span>
     <button class="icon-btn row-btn like ${liked ? 'active' : ''}" data-action="like" data-id="${track.id}" title="В избранное">${icon(liked ? 'heart' : 'heartOutline')}</button>
-    <button class="icon-btn row-btn dislike ${state.dislikes.has(track.id) ? 'active' : ''}" data-action="dislike" data-id="${track.id}" title="Не нравится">${icon('thumbDown')}</button>
+    <button class="icon-btn row-btn dislike ${state.dislikes.has(track.id) ? 'active' : ''}" data-action="dislike" data-id="${track.id}" title="Не нравится">${icon(state.dislikes.has(track.id) ? 'thumbDown' : 'thumbDownOutline')}</button>
     ${
       playlistId
         ? `<button class="icon-btn row-btn" data-action="remove-from-playlist" data-playlist="${playlistId}" data-index="${index}" title="Убрать из плейлиста">${icon('delete')}</button>`
@@ -1039,7 +1049,7 @@ async function renderArtist(seq, id) {
     <div class="page">
       <a class="back-link" href="#/artists">${icon('back')} Все артисты</a>
       <section class="collection-head">
-        <div class="collection-art round">${coverHtml(artist.coverArt || artist.id, { size: 600, alt: artist.name })}</div>
+        <div class="collection-art round">${artistCoverHtml(artist, { size: 600, alt: artist.name })}</div>
         <div class="collection-info">
           <div class="eyebrow">Артист</div>
           <h1>${esc(artist.name)}</h1>
@@ -1403,7 +1413,9 @@ function updatePlayerRating() {
     like.innerHTML = icon(liked ? 'heart' : 'heartOutline');
   }
   if (dislike) {
-    dislike.classList.toggle('active', track ? state.dislikes.has(track.id) : false);
+    const disliked = track ? state.dislikes.has(track.id) : false;
+    dislike.classList.toggle('active', disliked);
+    dislike.innerHTML = icon(disliked ? 'thumbDown' : 'thumbDownOutline');
   }
 }
 
@@ -1600,7 +1612,7 @@ function renderNowPlaying() {
       </div>
       <div class="np-actions">
         <button class="icon-btn like ${track && state.favorites.has(track.id) ? 'active' : ''}" data-action="like-current" title="В избранное">${icon(track && state.favorites.has(track.id) ? 'heart' : 'heartOutline')}</button>
-        <button class="icon-btn dislike ${track && state.dislikes.has(track.id) ? 'active' : ''}" data-action="dislike-current" title="Не нравится">${icon('thumbDown')}</button>
+        <button class="icon-btn dislike ${track && state.dislikes.has(track.id) ? 'active' : ''}" data-action="dislike-current" title="Не нравится">${icon(track && state.dislikes.has(track.id) ? 'thumbDown' : 'thumbDownOutline')}</button>
         <button class="icon-btn" data-action="add-to-playlist" data-id="${track?.id || ''}" ${track ? '' : 'disabled'} title="В плейлист">${icon('add')}</button>
         <button class="icon-btn" data-action="jump-album" ${track?.albumId ? '' : 'disabled'} title="К альбому">${icon('album')}</button>
       </div>
@@ -4132,11 +4144,51 @@ $('#register-invite').addEventListener('change', () => {
   if (code) showRegister(code);
 });
 
+const registerChecks = [
+  ['register-invite', 0],
+  ['register-username', 3],
+  ['register-password', 6],
+];
+
+function validateRegisterForm() {
+  let firstInvalid = null;
+  for (const [id, minLength] of registerChecks) {
+    const input = $(`#${id}`);
+    const error = $(`#${id}-error`);
+    const value = input.value.trim();
+    let message = '';
+    if (!value) message = 'Обязательное поле';
+    else if (value.length < minLength) {
+      message = `Минимум ${minLength} ${plural(minLength, 'символ', 'символа', 'символов')}`;
+    }
+    error.textContent = message;
+    input.classList.toggle('invalid', Boolean(message));
+    if (message) {
+      input.setAttribute('aria-invalid', 'true');
+      firstInvalid = firstInvalid || input;
+    } else {
+      input.removeAttribute('aria-invalid');
+    }
+  }
+  if (firstInvalid) firstInvalid.focus();
+  return !firstInvalid;
+}
+
+$('#register-form').addEventListener('input', (event) => {
+  const input = event.target.closest('.input');
+  const error = input && $(`#${input.id}-error`);
+  if (!error) return;
+  error.textContent = '';
+  input.classList.remove('invalid');
+  input.removeAttribute('aria-invalid');
+});
+
 $('#register-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = $('#register-submit');
   const errorBox = $('#register-error');
   errorBox.textContent = '';
+  if (!validateRegisterForm()) return;
   button.disabled = true;
   try {
     await api.register({
