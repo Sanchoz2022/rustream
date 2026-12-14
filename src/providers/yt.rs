@@ -286,19 +286,34 @@ impl YtProvider {
         {
             let db = self.db.clone();
             let albums = albums.clone();
-            let artists = artists.clone();
             tokio::spawn(async move {
                 for album in &albums {
                     if let Err(error) = ytm::remember_search_album(&db, album).await {
                         tracing::debug!("не удалось запомнить альбом {}: {error}", album.title);
                     }
                 }
-                for artist in &artists {
-                    if let Err(error) = ytm::remember_search_artist(&db, artist).await {
-                        tracing::debug!("не удалось запомнить артиста {}: {error}", artist.name);
-                    }
-                }
             });
+        }
+
+        // Артиста запоминаем сразу, а не в фоне: только после записи в каталог
+        // `artist_album_count` знает его имя и отдаёт то же число, что страница
+        // артиста, — живой поиск и теневая БД не расходятся.
+        let mut artist_rows = Vec::with_capacity(artists.len());
+        for artist in artists.iter().filter(|artist| !artist.name.trim().is_empty()) {
+            let row = match ytm::remember_search_artist(&self.db, artist).await {
+                Ok(row) => row,
+                Err(error) => {
+                    tracing::debug!("не удалось запомнить артиста {}: {error}", artist.name);
+                    ytm::search_artist_row(artist, 0)
+                }
+            };
+            // Артист без альбомов, треков и взаимодействий — шум выдачи,
+            // если имя не совпало с запросом точно. Ошибку БД считаем
+            // «видим»: лучше показать, чем спрятать всё.
+            match ytm::artist_is_visible(&self.db, &row.artist_id, &row.name, query).await {
+                Ok(false) => {}
+                _ => artist_rows.push(self.ytm_artist_to_artist(&row)),
+            }
         }
 
         Ok(SearchResult {
@@ -311,12 +326,7 @@ impl YtProvider {
                 .map(ytm::search_album_row)
                 .map(|album| self.ytm_album_to_album(&album))
                 .collect(),
-            artists: artists
-                .iter()
-                .filter(|artist| !artist.name.trim().is_empty())
-                .map(ytm::search_artist_row)
-                .map(|artist| self.ytm_artist_to_artist(&artist))
-                .collect(),
+            artists: artist_rows,
             tracks: vec![],
         })
     }
@@ -499,6 +509,9 @@ impl Provider for YtProvider {
         let albums = ytm::albums_by_artist(&self.db, &artist_id)
             .await
             .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+        let album_count = ytm::artist_album_count(&self.db, &artist_id)
+            .await
+            .map_err(|e| ProviderError::Upstream(e.to_string()))?;
 
         let ytm_artist = match ytm::artist_by_id(&self.db, &artist_id).await {
             Some(artist) => artist,
@@ -514,13 +527,13 @@ impl Provider for YtProvider {
                     thumbnail: String::new(),
                     description: String::new(),
                     created_at: 0,
-                    album_count: albums.len() as i64,
+                    album_count,
                 }
             }
         };
 
         let mut artist = self.ytm_artist_to_artist(&ytm_artist);
-        artist.album_count = albums.len() as i64;
+        artist.album_count = album_count;
         artist.albums = albums.iter().map(|a| self.ytm_album_to_album(a)).collect();
 
         Ok(artist)

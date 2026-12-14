@@ -59,11 +59,15 @@ impl LocalProvider {
 #[async_trait]
 impl Provider for LocalProvider {
     async fn search(&self, query: &str, limit: usize) -> ProviderResult<SearchResult> {
-        let q = format!("%{}%", query.to_lowercase());
+        let query = query.trim();
+        // Короткий запрос ищет только начало слова: как в ytm-поиске.
+        let short = crate::ytm::like_short(query);
+        let q = crate::ytm::like_pattern(query, short);
+        let col = |name: &str| crate::ytm::like_column(name, short);
         let lim = limit as i64;
 
         // Search tracks
-        let tracks: Vec<TrackRow> = sqlx::query_as(
+        let tracks: Vec<TrackRow> = sqlx::query_as(&format!(
             "SELECT t.track_id, t.title, ar.name as artist, ar.artist_id,
                     a.title as album, a.album_id, t.track_number, t.duration_ms,
                     a.year, a.genre, t.suffix, t.content_type, t.file_size,
@@ -71,13 +75,14 @@ impl Provider for LocalProvider {
              FROM tracks t
              JOIN artists ar ON ar.artist_id = t.artist_id
              JOIN albums a ON a.album_id = t.album_id
-             WHERE t.title LIKE ? COLLATE NOCASE
-                OR ar.name LIKE ? COLLATE NOCASE
-                OR a.title LIKE ? COLLATE NOCASE
+             WHERE {c_title} COLLATE NOCASE
+                OR {c_artist} COLLATE NOCASE
+                OR {c_album} COLLATE NOCASE
              LIMIT ?",
-        )
-        .bind(&q)
-        .bind(&q)
+            c_title = col("t.title"),
+            c_artist = col("ar.name"),
+            c_album = col("a.title"),
+        ))
         .bind(&q)
         .bind(lim)
         .fetch_all(&self.db)
@@ -113,18 +118,20 @@ impl Provider for LocalProvider {
             .collect();
 
         // Search albums
-        let albums: Vec<(String, String, String, String, i64, i64, i64, Option<String>, i64)> = sqlx::query_as(
-            "SELECT a.album_id, a.title, ar.name, ar.artist_id, a.track_count, a.duration_ms, COALESCE(a.year, 0), a.genre, a.created_at
-             FROM albums a
-             JOIN artists ar ON ar.artist_id = a.artist_id
-             WHERE a.title LIKE ? COLLATE NOCASE
-             LIMIT ?"
-        )
-        .bind(&q)
-        .bind(lim)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| ProviderError::Internal(e.to_string()))?;
+        let albums: Vec<(String, String, String, String, i64, i64, i64, Option<String>, i64)> =
+            sqlx::query_as(&format!(
+                "SELECT a.album_id, a.title, ar.name, ar.artist_id, a.track_count, a.duration_ms, COALESCE(a.year, 0), a.genre, a.created_at
+                 FROM albums a
+                 JOIN artists ar ON ar.artist_id = a.artist_id
+                 WHERE {c_title} COLLATE NOCASE
+                 LIMIT ?",
+                c_title = col("a.title"),
+            ))
+            .bind(&q)
+            .bind(lim)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         let albums: Vec<Album> = albums
             .into_iter()
@@ -146,9 +153,10 @@ impl Provider for LocalProvider {
             .collect();
 
         // Search artists
-        let artists: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT artist_id, name, album_count FROM artists WHERE name LIKE ? COLLATE NOCASE LIMIT ?"
-        )
+        let artists: Vec<(String, String, i64)> = sqlx::query_as(&format!(
+            "SELECT artist_id, name, album_count FROM artists WHERE {c_name} COLLATE NOCASE LIMIT ?",
+            c_name = col("name"),
+        ))
         .bind(&q)
         .bind(lim)
         .fetch_all(&self.db)

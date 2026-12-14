@@ -1071,8 +1071,14 @@ fn parse_album_items(data: &Value, limit: usize) -> Vec<Album> {
 /// Парсит элементы поиска артистов: `musicResponsiveListItemRenderer` с фильтром
 /// `ARTISTS_FILTER`. YouTube отдаёт имя, картинку и `UC…`-id.
 fn parse_artist_items(data: &Value, limit: usize) -> Vec<Artist> {
+    // Только полки результатов (`musicShelfRenderer`): карусель «Похожие
+    // артисты» (`musicCarouselShelfRenderer`) в выдаче не результат поиска.
+    let mut shelves = Vec::new();
+    collect_key(data, "musicShelfRenderer", &mut shelves);
     let mut items = Vec::new();
-    collect_key(data, "musicResponsiveListItemRenderer", &mut items);
+    for shelf in &shelves {
+        collect_key(shelf, "musicResponsiveListItemRenderer", &mut items);
+    }
 
     let mut artists: Vec<Artist> = Vec::new();
     for item in items {
@@ -1730,7 +1736,7 @@ mod tests {
 
     #[test]
     fn parses_artist_search_items() {
-        let data = json!({ "contents": [{ "musicResponsiveListItemRenderer": {
+        let artist = json!({ "musicResponsiveListItemRenderer": {
             "navigationEndpoint": { "browseEndpoint": {
                 "browseId": "UCradiohead",
                 "browseEndpointContextSupportedConfigs": {
@@ -1741,7 +1747,26 @@ mod tests {
                 column(vec![run("Radiohead", None)]),
                 column(vec![run("Исполнитель", None)])
             ]
-        }}]});
+        }});
+        let similar = json!({ "musicResponsiveListItemRenderer": {
+            "navigationEndpoint": { "browseEndpoint": {
+                "browseId": "UCsimilar",
+                "browseEndpointContextSupportedConfigs": {
+                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } },
+            "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://lh3.googleusercontent.com/s=w120-h120-p-l90-rj" } ] } } },
+            "flexColumns": [
+                column(vec![run("Thom Yorke", None)]),
+                column(vec![run("Исполнитель", None)])
+            ]
+        }});
+        let data = json!({
+            "contents": [{ "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer":
+            { "contents": [
+                { "musicShelfRenderer": { "contents": [artist] } },
+                { "musicCarouselShelfRenderer": { "contents": [similar] } }
+            ] } } } } ] } ]
+        });
         let artists = parse_artist_items(&data, 10);
         assert_eq!(
             artists,
@@ -1750,7 +1775,8 @@ mod tests {
                 name: "Radiohead".into(),
                 thumbnail: "https://lh3.googleusercontent.com/b=w544-h544-l90-rj".into(),
                 description: String::new(),
-            }]
+            }],
+            "карусель «Похожие артисты» в выдачу не попадает"
         );
     }
 

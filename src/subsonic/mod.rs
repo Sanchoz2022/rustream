@@ -628,7 +628,15 @@ async fn load_index(
         WHERE trim(r.name) NOT IN ('','YouTube Music') AND r.artist_id!='ytm' AND r.artist_id NOT LIKE 'ytm-group-%'
         GROUP BY r.artist_id ORDER BY count(a.album_id) DESC,r.artist_id")
         .bind(user).fetch_all(db).await.map_err(|e|{tracing::error!("index: {e}");fail(0,"Database error")})?;
-        for (id, name, count, visible) in remote {
+        // Счётчик — тот же `artist_album_count`, что на странице артиста,
+        // а не count(a.album_id) с условием track_count>0: иначе список
+        // артистов расходится с выдачей getArtist.
+        let ids: Vec<String> = remote.iter().map(|r| r.0.clone()).collect();
+        let counts = crate::ytm::artist_album_counts(db, &ids)
+            .await
+            .map_err(|e|{tracing::error!("index: {e}");fail(0,"Database error")})?;
+        for (id, name, _, visible) in remote {
+            let count = counts.get(&id).copied().unwrap_or(0);
             let key = crate::ytm::normalize_key(&name);
             if let Some(row) = combined.get_mut(&key) {
                 if !row.0.starts_with(crate::ytm::ARTIST_PREFIX) {
@@ -819,7 +827,19 @@ async fn get_artist(
             _ => 2,
         });
     }
-    artist.album_count = albums.len() as i64;
+    // Одноимённые артисты могли добавить уже учтённые альбомы: каталог
+    // догоняет их по имени, страница — повторным hub.artist(). Дедуп по id,
+    // чтобы список и счётчик не разъезжались.
+    let mut seen = std::collections::HashSet::new();
+    albums.retain(|a| seen.insert(a["id"].clone()));
+    artist.album_count = if artist.id.starts_with(crate::ytm::ARTIST_PREFIX) {
+        // Единый счётчик: совпадает с search3, getArtists и списком выше.
+        crate::ytm::artist_album_count(db, &artist.id)
+            .await
+            .unwrap_or(albums.len() as i64)
+    } else {
+        albums.len() as i64
+    };
     ok(json!({
         "artist": {
             "id": artist.id,

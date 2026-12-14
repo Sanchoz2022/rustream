@@ -18,7 +18,7 @@ use axum::{
 use bytes::Bytes;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, SqlitePool};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -479,20 +479,57 @@ pub async fn list(
     Ok(Some(songs.iter().map(song_json).collect()))
 }
 
+/// Короткий запрос (< 4 символов) ищет только начало слова: первое слово
+/// строки или слово после пробела. Длинный — любую подстроку.
+pub(crate) fn like_short(query: &str) -> bool {
+    query.trim().chars().count() < 4
+}
+
 /// `%запрос%` для LIKE с ESCAPE '\': экранируем сам бэкслеш, затем % и _.
-fn like_pattern(query: &str) -> String {
+/// Для короткого запроса шаблон требует пробел перед словом.
+pub(crate) fn like_pattern(query: &str, short: bool) -> String {
     let escaped = query
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
-    format!("%{escaped}%")
+    if short {
+        format!("% {escaped}%")
+    } else {
+        format!("%{escaped}%")
+    }
+}
+
+/// Условие LIKE по колонке (параметр `?1`): для короткого запроса строка
+/// получает пробел спереди, поэтому шаблон `% слово%` ловит первое слово и
+/// слова после пробела, но не середину слова.
+pub(crate) fn like_column(column: &str, short: bool) -> String {
+    if short {
+        format!("(' ' || {column}) LIKE ?1 ESCAPE '\\'")
+    } else {
+        format!("{column} LIKE ?1 ESCAPE '\\'")
+    }
 }
 
 /// Строки теневой БД в форме `Song` вместе с числом прослушиваний: по нему
 /// ранжируется выдача, без отдельного запроса к `plays`.
 async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<(Song, i64)>> {
-    let pattern = like_pattern(query);
+    let query = query.trim();
+    let short = like_short(query);
+    let pattern = like_pattern(query, short);
     let prefix = pattern.trim_start_matches('%').to_string();
+    let by_title = like_column("title", short);
+    let by_artist = like_column("artist", short);
+    let by_album = like_column("album", short);
+    let sql = format!(
+        "SELECT video_id, title, artist, album, duration_ms, thumbnail, year, track,
+                (SELECT COUNT(*) FROM plays p
+                 WHERE p.track_id = 'ytm-' || ytm_tracks.video_id) AS plays
+         FROM ytm_tracks
+         WHERE {by_title} OR {by_artist} OR {by_album}
+         ORDER BY CASE WHEN title LIKE ?2 ESCAPE '\\' THEN 0 ELSE 1 END,
+                  title COLLATE NOCASE
+         LIMIT ?3",
+    );
     let rows: Vec<(
         String,
         String,
@@ -503,25 +540,12 @@ async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<
         Option<i64>,
         Option<i64>,
         i64,
-    )> = sqlx::query_as(
-        "SELECT video_id, title, artist, album, duration_ms, thumbnail, year, track,
-                (SELECT COUNT(*) FROM plays p
-                 WHERE p.track_id = 'ytm-' || ytm_tracks.video_id) AS plays
-         FROM ytm_tracks
-         WHERE title LIKE ? ESCAPE '\\'
-            OR artist LIKE ? ESCAPE '\\'
-            OR album LIKE ? ESCAPE '\\'
-         ORDER BY CASE WHEN title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
-                  title COLLATE NOCASE
-         LIMIT ?",
-    )
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(&prefix)
-    .bind(limit as i64)
-    .fetch_all(db)
-    .await?;
+    )> = sqlx::query_as(&sql)
+        .bind(&pattern)
+        .bind(&prefix)
+        .bind(limit as i64)
+        .fetch_all(db)
+        .await?;
 
     Ok(rows
         .into_iter()
@@ -639,7 +663,7 @@ pub fn search_album_row(album: &innertube::Album) -> YtmAlbum {
     }
 }
 
-pub fn search_artist_row(artist: &innertube::Artist) -> YtmArtist {
+pub fn search_artist_row(artist: &innertube::Artist, album_count: i64) -> YtmArtist {
     YtmArtist {
         artist_id: artist_id_for(&artist.name),
         browse_id: artist.browse_id.clone(),
@@ -647,7 +671,7 @@ pub fn search_artist_row(artist: &innertube::Artist) -> YtmArtist {
         thumbnail: artist.thumbnail.clone(),
         description: artist.description.clone(),
         created_at: chrono::Utc::now().timestamp(),
-        album_count: 0,
+        album_count,
     }
 }
 
@@ -656,7 +680,11 @@ pub fn search_artist_row(artist: &innertube::Artist) -> YtmArtist {
 /// (`track_count_confirmed`) и пустым названием: `track_count = 0` у
 /// неоткрытого альбома — не повод выкидывать его из выдачи.
 async fn shadow_albums(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<(YtmAlbum, i64)>> {
-    let pattern = format!("%{}%", query.trim());
+    let query = query.trim();
+    let short = like_short(query);
+    let pattern = like_pattern(query, short);
+    let by_title = like_column("a.title", short);
+    let by_artist = like_column("a.artist", short);
     type Row = (
         String,
         String,
@@ -670,23 +698,22 @@ async fn shadow_albums(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec
         i64,
         i64,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    let sql = format!(
         "SELECT a.album_id, a.browse_id, a.title, a.artist, a.artist_id, a.year, a.genre,
                 a.track_count, a.duration_ms, a.created_at,
                 (SELECT COUNT(*) FROM plays p JOIN ytm_tracks t
                    ON p.track_id = 'ytm-' || t.video_id
                  WHERE t.album = a.title AND t.artist = a.artist) AS plays
          FROM ytm_albums a
-         WHERE trim(a.title) != ''
-           AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)
-           AND (a.title LIKE ?1 OR a.artist LIKE ?1)
+         WHERE {VISIBLE_ALBUM} AND ({by_title} OR {by_artist})
          ORDER BY a.track_count DESC, a.title COLLATE NOCASE
          LIMIT ?2",
-    )
-    .bind(&pattern)
-    .bind(limit.clamp(1, 100) as i64)
-    .fetch_all(db)
-    .await?;
+    );
+    let rows: Vec<Row> = sqlx::query_as(&sql)
+        .bind(&pattern)
+        .bind(limit.clamp(1, 100) as i64)
+        .fetch_all(db)
+        .await?;
     Ok(rows
         .into_iter()
         .map(
@@ -731,39 +758,44 @@ async fn shadow_artists(
     query: &str,
     limit: usize,
 ) -> Result<Vec<(YtmArtist, i64)>> {
-    let pattern = format!("%{}%", query.trim());
-    let rows: Vec<(String, String, String, String, String, i64, i64, i64)> = sqlx::query_as(
+    let query = query.trim();
+    let short = like_short(query);
+    let pattern = like_pattern(query, short);
+    let by_name = like_column("ar.name", short);
+    let rows: Vec<(String, String, String, String, String, i64, i64, i64)> = sqlx::query_as(&format!(
         "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
                 ar.created_at,
-                (SELECT COUNT(*) FROM ytm_albums a
-                 WHERE a.artist_id = ar.artist_id
-                   AND trim(a.title) != ''
-                   AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)) AS album_count,
                 (SELECT COUNT(*) FROM plays p JOIN ytm_tracks t
                    ON p.track_id = 'ytm-' || t.video_id
-                 WHERE t.artist = ar.name) AS plays
+                 WHERE t.artist = ar.name) AS plays,
+                (SELECT COUNT(*) FROM ytm_tracks t WHERE t.artist = ar.name) AS tracks
          FROM ytm_artists ar
-         WHERE trim(ar.name) != '' AND ar.name LIKE ?1
+         WHERE trim(ar.name) != '' AND {by_name}
          ORDER BY ar.name COLLATE NOCASE
          LIMIT ?2",
-    )
+    ))
     .bind(&pattern)
     .bind(limit.clamp(1, 100) as i64)
     .fetch_all(db)
     .await?;
+
+    // Счётчик — тот же, что на странице артиста, одним запросом на всю выдачу.
+    let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+    let counts = artist_album_counts(db, &ids).await?;
+    // Артист без альбомов, треков и прослушиваний — шум выдачи, кроме
+    // точного совпадения имени с запросом.
+    let key = query.to_lowercase();
     Ok(rows
         .into_iter()
+        .filter(|row| {
+            row.6 > 0
+                || row.7 > 0
+                || counts.get(&row.0).copied().unwrap_or(0) > 0
+                || row.2.to_lowercase() == key
+        })
         .map(
-            |(
-                artist_id,
-                browse_id,
-                name,
-                thumbnail,
-                description,
-                created_at,
-                album_count,
-                plays,
-            )| {
+            |(artist_id, browse_id, name, thumbnail, description, created_at, plays, _tracks)| {
+                let album_count = counts.get(&artist_id).copied().unwrap_or(0);
                 (
                     YtmArtist {
                         artist_id,
@@ -896,14 +928,7 @@ pub async fn remember_search_artist(
     .bind(now)
     .execute(&mut *tx).await?;
     tx.commit().await?;
-    let album_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM ytm_albums a
-         WHERE a.artist_id = ? AND trim(a.title) != ''
-           AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)",
-    )
-    .bind(&artist_id)
-    .fetch_one(db)
-    .await?;
+    let album_count = artist_album_count(db, &artist_id).await?;
     Ok(YtmArtist {
         artist_id,
         browse_id: artist.browse_id.clone(),
@@ -2111,23 +2136,22 @@ pub(crate) fn normalize_key(value: &str) -> String {
 /// Артисты каталога YouTube Music.
 #[allow(dead_code)]
 pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
-    let rows: Vec<(String, String, String, String, String, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
         "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
-                ar.created_at,
-                (SELECT COUNT(*) FROM ytm_albums a
-                 WHERE a.artist_id = ar.artist_id
-                   AND trim(a.title) != ''
-                   AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0))
+                ar.created_at
          FROM ytm_artists ar
          ORDER BY ar.name COLLATE NOCASE",
     )
     .fetch_all(db)
     .await?;
 
+    let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+    let counts = artist_album_counts(db, &ids).await?;
     let artists: Vec<YtmArtist> = rows
         .into_iter()
         .map(
-            |(artist_id, browse_id, name, thumbnail, description, created, album_count)| {
+            |(artist_id, browse_id, name, thumbnail, description, created)| {
+                let album_count = counts.get(&artist_id).copied().unwrap_or(0);
                 YtmArtist {
                     artist_id,
                     browse_id,
@@ -2356,6 +2380,151 @@ async fn track_stats(
     .filter(|(count, ..)| *count > 0)
 }
 
+/// Условие видимости альбома в каталоге: скрыт только подтверждённо пустой
+/// альбом (`track_count_confirmed`) и альбом с пустым названием.
+/// Неподтверждённый `track_count = 0` — «ещё не открывали», такой альбом
+/// виден и в списке, и в счётчике.
+pub const VISIBLE_ALBUM: &str =
+    "trim(a.title) != '' AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)";
+
+/// Число альбомов артиста — ровно столько, сколько отдаёт `albums_by_artist`
+/// (страница артиста). Единственное место, где считается `album_count`:
+/// поиск, списки и страница артиста зовут его, поэтому число не расходится
+/// между теневой БД, живым поиском и страницей.
+pub async fn artist_album_count(db: &SqlitePool, artist_id: &str) -> Result<i64> {
+    Ok(albums_by_artist(db, artist_id).await?.len() as i64)
+}
+
+/// Виден ли артист в выдаче поиска: есть альбомы, треки или взаимодействия,
+/// либо имя точно совпало с запросом. Иначе это шум — имя из подсказок
+/// InnerTube, за которым в каталоге ничего нет.
+pub async fn artist_is_visible(
+    db: &SqlitePool,
+    artist_id: &str,
+    name: &str,
+    query: &str,
+) -> Result<bool> {
+    if name.trim().to_lowercase() == query.trim().to_lowercase() {
+        return Ok(true);
+    }
+    if artist_album_count(db, artist_id).await? > 0 {
+        return Ok(true);
+    }
+    let tracks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ytm_tracks WHERE artist = ?1")
+            .bind(name)
+            .fetch_one(db)
+            .await?;
+    Ok(tracks > 0)
+}
+
+/// Пакетный `artist_album_count` для списков артистов: тот же набор альбомов
+/// (свои, старые без владельца и известные только по трекам), но одним
+/// проходом по БД — списку из тысяч артистов не нужен запрос на каждого.
+pub async fn artist_album_counts(
+    db: &SqlitePool,
+    artist_ids: &[String],
+) -> Result<HashMap<String, i64>> {
+    let mut counts: HashMap<String, i64> = artist_ids.iter().map(|id| (id.clone(), 0)).collect();
+    if counts.is_empty() {
+        return Ok(counts);
+    }
+    let ids: Vec<String> = counts.keys().cloned().collect();
+
+    let mut query = QueryBuilder::new("SELECT artist_id, name FROM ytm_artists WHERE artist_id IN (");
+    let mut separated = query.separated(", ");
+    for id in &ids {
+        separated.push_bind(id);
+    }
+    separated.push_unseparated(")");
+    let names: Vec<(String, String)> = query.build_query_as().fetch_all(db).await?;
+
+    let mut by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (id, name) in &names {
+        by_name
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push((id.clone(), name.clone()));
+    }
+
+    // Видимые альбомы каталога этого артиста и старые без владельца.
+    let mut query = QueryBuilder::new(
+        "SELECT a.album_id, a.artist_id, a.artist FROM ytm_albums a
+         WHERE (a.artist_id IN (",
+    );
+    let mut separated = query.separated(", ");
+    for id in &ids {
+        separated.push_bind(id);
+    }
+    separated.push_unseparated(") OR (a.artist != '' AND a.artist COLLATE NOCASE IN (");
+    let mut separated = query.separated(", ");
+    for (_, name) in &names {
+        separated.push_bind(name);
+    }
+    separated.push_unseparated("))) AND ");
+    query.push(VISIBLE_ALBUM);
+    let rows: Vec<(String, String, String)> = query.build_query_as().fetch_all(db).await?;
+
+    let mut visible: HashMap<String, HashSet<String>> =
+        ids.iter().map(|id| (id.clone(), HashSet::new())).collect();
+    for (album_id, owner, artist) in rows {
+        if let Some(set) = visible.get_mut(&owner) {
+            set.insert(album_id.clone());
+        }
+        if !artist.is_empty() {
+            if let Some(artists) = by_name.get(&artist.to_ascii_lowercase()) {
+                for (id, _) in artists {
+                    if let Some(set) = visible.get_mut(id) {
+                        set.insert(album_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Альбомы, известные только по трекам: `albums_by_artist` группирует их
+    // по названию для каждого артиста, здесь — так же, по названию.
+    if !names.is_empty() {
+        let mut query = QueryBuilder::new("SELECT artist, CASE WHEN album = '' THEN ");
+        query.push_bind(NO_ALBUM);
+        query.push(
+            " ELSE album END
+             FROM ytm_tracks
+             WHERE catalog_id = '' AND artist COLLATE NOCASE IN (",
+        );
+        let mut separated = query.separated(", ");
+        for (_, name) in &names {
+            separated.push_bind(name);
+        }
+        separated.push_unseparated(") GROUP BY artist, album");
+        let groups: Vec<(String, String)> = query.build_query_as().fetch_all(db).await?;
+
+        let mut track_albums: HashMap<String, HashSet<String>> = HashMap::new();
+        for (artist, album) in groups {
+            track_albums
+                .entry(artist.to_ascii_lowercase())
+                .or_default()
+                .insert(album);
+        }
+        for (id, name) in &names {
+            let Some(titles) = track_albums.get(&name.to_ascii_lowercase()) else {
+                continue;
+            };
+            let known = &visible[id];
+            let extra = titles
+                .iter()
+                .filter(|title| !known.contains(&album_id_for(name, title)))
+                .count() as i64;
+            *counts.get_mut(id).unwrap() += extra;
+        }
+    }
+
+    for (id, set) in visible {
+        *counts.get_mut(&id).unwrap() += set.len() as i64;
+    }
+    Ok(counts)
+}
+
 /// Альбомы одного артиста каталога (для страницы артиста).
 pub async fn albums_by_artist(db: &SqlitePool, artist_id: &str) -> Result<Vec<YtmAlbum>> {
     // Старые альбомы могли попасть в каталог до появления artist_id и лежат
@@ -2382,14 +2551,12 @@ pub async fn albums_by_artist(db: &SqlitePool, artist_id: &str) -> Result<Vec<Yt
     );
     // Только альбомы этого артиста: страница артиста и его обложка не должны
     // перечитывать весь каталог на каждый запрос.
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT album_id, browse_id, title, artist, artist_id, year, genre,
-                track_count, duration_ms, created_at
-         FROM ytm_albums
-         WHERE (artist_id = ? OR (artist != '' AND artist COLLATE NOCASE = ?))
-           AND trim(title) != ''
-           AND NOT (track_count_confirmed = 1 AND track_count = 0)",
-    )
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT a.album_id, a.browse_id, a.title, a.artist, a.artist_id, a.year, a.genre,
+                a.track_count, a.duration_ms, a.created_at
+         FROM ytm_albums a
+         WHERE (a.artist_id = ? OR (a.artist != '' AND a.artist COLLATE NOCASE = ?)) AND {VISIBLE_ALBUM}",
+    ))
     .bind(artist_id)
     .bind(&name)
     .fetch_all(db)
@@ -2843,13 +3010,9 @@ pub async fn run_meta_reindex(db: SqlitePool, state: Arc<YtmState>) {
 
 /// Артист каталога по Subsonic-id (`ytm-artist-…`).
 pub async fn artist_by_id(db: &SqlitePool, artist_id: &str) -> Option<YtmArtist> {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>(
+    let row = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
         "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
-                ar.created_at,
-                (SELECT COUNT(*) FROM ytm_albums a
-                 WHERE a.artist_id = ar.artist_id
-                   AND trim(a.title) != ''
-                   AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0))
+                ar.created_at
          FROM ytm_artists ar WHERE ar.artist_id = ?",
     )
     .bind(artist_id)
@@ -2863,7 +3026,7 @@ pub async fn artist_by_id(db: &SqlitePool, artist_id: &str) -> Option<YtmArtist>
         thumbnail: row.3,
         description: row.4,
         created_at: row.5,
-        album_count: row.6,
+        album_count: artist_album_count(db, artist_id).await.ok()?,
     })
 }
 
@@ -4310,13 +4473,23 @@ mod tests {
 
     #[test]
     fn like_pattern_escapes_wildcards() {
-        assert_eq!(like_pattern("creep"), "%creep%");
-        assert_eq!(like_pattern("a_b%c"), "%a\\_b\\%c%");
-        assert_eq!(like_pattern("back\\slash"), "%back\\\\slash%");
+        assert_eq!(like_pattern("creep", false), "%creep%");
+        assert_eq!(like_pattern("a_b%c", false), "%a\\_b\\%c%");
+        assert_eq!(like_pattern("back\\slash", false), "%back\\\\slash%");
         // Запрос, начинающийся с %, не теряет экранирование в префиксном бусте.
-        let pattern = like_pattern("%ok");
+        let pattern = like_pattern("%ok", false);
         assert_eq!(pattern, "%\\%ok%");
         assert_eq!(pattern.trim_start_matches('%'), "\\%ok%");
+
+        // Короткий запрос (< 4 символов) — только начало слова.
+        assert!(like_short("ok"));
+        assert!(!like_short("creep"));
+        assert_eq!(like_pattern("ok", true), "% ok%");
+        assert_eq!(
+            like_column("title", true),
+            "(' ' || title) LIKE ?1 ESCAPE '\\'"
+        );
+        assert_eq!(like_column("title", false), "title LIKE ?1 ESCAPE '\\'");
     }
 
     fn set(v: &[&str]) -> HashSet<String> {
@@ -4705,6 +4878,147 @@ mod tests {
         let found = search_shadow_artists(&db, "psy", 5).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].artist_id, "ytm-artist-psy");
+    }
+
+    /// Артист без альбомов, треков и прослушиваний — шум выдачи: его прячут
+    /// и теневая выдача, и живой путь, кроме точного совпадения имени.
+    #[tokio::test]
+    async fn search_hides_artists_without_any_content() {
+        let db = crate::db::test_pool().await;
+        for (id, name) in [("ytm-artist-ghost", "Ghost"), ("ytm-artist-singer", "Singer")] {
+            sqlx::query(
+                "INSERT INTO ytm_artists (artist_id, name, created_at, synced_at)
+                 VALUES (?, ?, 1, 1)",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO ytm_tracks (video_id, title, artist, album, created_at, last_used_at)
+             VALUES ('vid-singer', 'Song', 'Singer', '', 1, 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert!(
+            shadow_artists(&db, "gho", 5).await.unwrap().is_empty(),
+            "имя без содержимого не результат поиска"
+        );
+        assert_eq!(
+            shadow_artists(&db, "Ghost", 5).await.unwrap().len(),
+            1,
+            "точное совпадение имени показываем"
+        );
+        assert!(!artist_is_visible(&db, "ytm-artist-ghost", "Ghost", "gho")
+            .await
+            .unwrap());
+        assert!(artist_is_visible(&db, "ytm-artist-ghost", "Ghost", "Ghost")
+            .await
+            .unwrap());
+        assert_eq!(
+            shadow_artists(&db, "sing", 5).await.unwrap().len(),
+            1,
+            "трек без альбома — уже не шум"
+        );
+        assert!(artist_is_visible(&db, "ytm-artist-singer", "Singer", "sin")
+            .await
+            .unwrap());
+    }
+
+    /// Артист из живого поиска, у которого 14 видимых альбомов: 12 своих без
+    /// подтверждённого счётчика треков и 2 старых без владельца. Рядом лежит
+    /// шум: подтверждённо пустой альбом и альбом с пустым названием.
+    async fn seed_nagart(db: &SqlitePool) -> String {
+        let id = artist_id_for("NAGART");
+        sqlx::query(
+            "INSERT INTO ytm_artists (artist_id, name, created_at, synced_at)
+             VALUES (?, 'NAGART', 1, 1)",
+        )
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+        for n in 0..12 {
+            let title = format!("Album {n:02}");
+            sqlx::query(
+                "INSERT INTO ytm_albums
+                     (album_id, title, artist, artist_id, track_count, created_at, synced_at)
+                 VALUES (?, ?, 'NAGART', ?, 0, 1, 1)",
+            )
+            .bind(album_id_for("NAGART", &title))
+            .bind(&title)
+            .bind(&id)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        for title in ["Legacy One", "Legacy Two"] {
+            sqlx::query(
+                "INSERT INTO ytm_albums
+                     (album_id, title, artist, artist_id, track_count, created_at, synced_at)
+                 VALUES (?, ?, 'NAGART', '', 1, 1, 1)",
+            )
+            .bind(album_id_for("NAGART", title))
+            .bind(title)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO ytm_albums
+                 (album_id, title, artist, artist_id, track_count, track_count_confirmed,
+                  created_at, synced_at)
+             VALUES ('ytm-album-empty', 'Пустой', 'NAGART', ?, 0, 1, 1, 1)",
+        )
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO ytm_albums
+                 (album_id, title, artist, artist_id, track_count, created_at, synced_at)
+             VALUES ('ytm-album-noname', '   ', 'NAGART', ?, 0, 1, 1)",
+        )
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn artist_album_count_matches_discography_on_every_path() {
+        let db = crate::db::test_pool().await;
+        let id = seed_nagart(&db).await;
+
+        let list = albums_by_artist(&db, &id).await.unwrap();
+        assert_eq!(list.len(), 14, "страница артиста: 12 своих + 2 старых");
+        assert_eq!(artist_album_count(&db, &id).await.unwrap(), 14);
+
+        let shadow = shadow_artists(&db, "nagart", 5).await.unwrap();
+        assert_eq!(shadow.len(), 1);
+        assert_eq!(shadow[0].0.album_count, 14, "теневая выдача");
+
+        let live = remember_search_artist(
+            &db,
+            &innertube::Artist {
+                browse_id: "UCnagart".into(),
+                name: "NAGART".into(),
+                thumbnail: String::new(),
+                description: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(live.album_count, 14, "живой путь после remember");
+
+        assert_eq!(artist_by_id(&db, &id).await.unwrap().album_count, 14);
+        let counts = artist_album_counts(&db, &[id.clone()]).await.unwrap();
+        assert_eq!(counts[&id], 14, "пакетный счётчик для списков");
     }
 
     #[test]
