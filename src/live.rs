@@ -1734,14 +1734,21 @@ async fn session_seed_artist(db: &SqlitePool, session: &LiveSession) -> Option<S
     }
 }
 
+/// Размер порции волны по умолчанию: первая порция сессии и докачка.
+pub const DEFAULT_BATCH: i64 = 20;
+/// Серверный потолок count для порции волны.
+pub const MAX_BATCH: i64 = 50;
+
 pub async fn create_session(
     db: &SqlitePool,
     user_id: &str,
     mode: Mode,
+    count: i64,
     seed_type: Option<&str>,
     seed_id: Option<&str>,
     app: Option<&Arc<RwLock<crate::AppState>>>,
 ) -> Result<(String, Vec<Value>)> {
+    let count = count.clamp(1, MAX_BATCH);
     let session_id = format!("{:032x}", rand::random::<u128>());
     let created_at = chrono::Utc::now().timestamp();
     let mut state = SessionState::default();
@@ -1774,7 +1781,7 @@ pub async fn create_session(
     .execute(db)
     .await?;
 
-    let tracks = session_next(db, user_id, &session_id, 8, app)
+    let tracks = session_next(db, user_id, &session_id, count, app)
         .await?
         .unwrap_or_default();
     Ok((session_id, tracks))
@@ -1790,7 +1797,7 @@ pub async fn session_next(
     let Some(mut session) = load_session(db, user_id, session_id).await? else {
         return Ok(None);
     };
-    let count = count.clamp(1, 50) as usize;
+    let count = count.clamp(1, MAX_BATCH) as usize;
     let (mut pool, starred) = session_candidates(db, &session, app).await;
     pool.truncate((count * 4).max(count));
 
@@ -2455,7 +2462,7 @@ mod tests {
             seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 5).await;
         }
 
-        let (session_id, first) = create_session(&db, "u", Mode::Mixed, None, None, None)
+        let (session_id, first) = create_session(&db, "u", Mode::Mixed, 8, None, None, None)
             .await
             .unwrap();
         assert_eq!(first.len(), 8);
@@ -2479,13 +2486,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_session_respects_requested_count() {
+        let db = crate::db::test_pool().await;
+        for index in 0..10 {
+            seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 5).await;
+        }
+
+        let (_session_id, first) = create_session(&db, "u", Mode::Mixed, 20, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 20);
+
+        // Нижняя граница: count вне диапазона приводится к 1, а не к пустой порции.
+        let (_session_id, tiny) = create_session(&db, "u2", Mode::Mixed, 0, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(tiny.len(), 1);
+
+        // Верхняя граница — 50, даже если просят больше.
+        let (_session_id, big) = create_session(&db, "u3", Mode::Mixed, 500, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(big.len(), 50);
+    }
+
+    #[tokio::test]
     async fn three_skips_exclude_the_artist() {
         let db = crate::db::test_pool().await;
         for index in 0..6 {
             seed_artist(&db, &format!("ar{index}"), &format!("Artist {index}"), 3).await;
         }
 
-        let (session_id, batch) = create_session(&db, "u", Mode::Mixed, None, None, None)
+        let (session_id, batch) = create_session(&db, "u", Mode::Mixed, 8, None, None, None)
             .await
             .unwrap();
         let track_id = batch[0]["id"].as_str().unwrap().to_string();
@@ -2565,7 +2597,7 @@ mod tests {
             .await;
         }
 
-        let (_session_id, batch) = create_session(&db, "u", Mode::Discover, None, None, None)
+        let (_session_id, batch) = create_session(&db, "u", Mode::Discover, 8, None, None, None)
             .await
             .unwrap();
         assert!(!batch.is_empty());
@@ -2581,7 +2613,7 @@ mod tests {
         seed_artist(&db, "a1", "Alpha", 5).await;
         seed_artist(&db, "a2", "Beta", 5).await;
 
-        let (session_id, _batch) = create_session(&db, "u", Mode::Mixed, None, None, None)
+        let (session_id, _batch) = create_session(&db, "u", Mode::Mixed, 8, None, None, None)
             .await
             .unwrap();
         assert!(set_session_mode(&db, "u", &session_id, Mode::Discover)

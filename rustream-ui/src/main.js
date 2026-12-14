@@ -10,6 +10,7 @@ import {
   formatDurationLong,
   formatBytes,
 } from './player.js';
+import { LIVE_REFILL, LiveRefill, freshTracks, remainingAfterCurrent } from './live-refill.js';
 
 const player = new Player();
 const root = document.getElementById('app');
@@ -1624,6 +1625,11 @@ function renderNowPlaying() {
   else renderQueuePanel(panel);
 }
 
+// После докачки волны очередь в открытой панели должна показать новые треки.
+function refreshQueuePanel() {
+  if (state.npOpen && state.npTab === 'queue') renderNowPlaying();
+}
+
 async function renderLyricsPanel(panel, track) {
   if (!track) {
     panel.innerHTML = emptyPanel('lyrics', 'Текст появится здесь', 'Включите трек — и мы поищем файл .lrc рядом с аудио.');
@@ -1755,8 +1761,12 @@ function renderEqPanel(panel) {
 
 function renderQueuePanel(panel) {
   const queue = player.queue;
+  const remaining = remainingAfterCurrent(queue.length, player.index);
+  const title = state.liveMode
+    ? `<h3>Поток · осталось ${remaining}</h3>`
+    : `<h3>Очередь</h3><span class="muted">${queue.length} ${plural(queue.length, 'трек', 'трека', 'треков')}</span>`;
   panel.innerHTML = `
-    <div class="panel-title"><h3>Очередь</h3><span class="muted">${queue.length} ${plural(queue.length, 'трек', 'трека', 'треков')}</span></div>
+    <div class="panel-title">${title}</div>
     ${
       queue.length
         ? `<div class="queue-list" id="queue-list">${queue
@@ -2183,13 +2193,36 @@ function restorePlayback() {
   updateTimeUi();
 }
 
+// --- Live: докачка волны заранее ------------------------------------------
+// Пока очередь играет, держим в ней запас: запрос идёт во время трека, поэтому
+// стык не превращается в паузу, а queueend остаётся запасным вариантом.
+const liveRefill = new LiveRefill({
+  fetchNext: (count) => api.getLiveSessionNext(state.liveSessionId, count),
+  getQueue: () => player.queue,
+  append: (fresh) => {
+    player.appendTracks(fresh);
+    pushPlayerState();
+    refreshQueuePanel();
+  },
+});
+
+function preloadLiveQueue() {
+  if (!state.liveMode || !state.liveSessionId) return;
+  liveRefill.onTrackChange(player.index).catch(() => {
+    // Ошибку уже учёл backoff — повторим на следующем треке, не мешая воспроизведению.
+  });
+}
+
+player.addEventListener('track', preloadLiveQueue);
+
 async function startLive() {
   try {
     toast('Собираю персональный поток…');
-    const session = await api.createLiveSession();
+    const session = await api.createLiveSession(undefined, LIVE_REFILL.batch);
     if (!session.tracks.length) return toast('В библиотеке пока нет треков', 'warn');
     setLiveMode(true);
     state.liveSessionId = session.sessionId;
+    liveRefill.reset();
     state.currentTracks = session.tracks;
     await player.playTracks(session.tracks, 0);
     toast('Live включён');
@@ -4107,14 +4140,16 @@ document.addEventListener('visibilitychange', () => {
 player.addEventListener('queueend', async () => {
   if (!state.liveMode || !state.liveSessionId) return;
   try {
+    // Запасной путь: предзагрузка не успела (ошибка, backoff, долгая пауза).
     const tracks = await api.getLiveSessionNext(state.liveSessionId, 25);
-    const existing = new Set(player.queue.map((track) => track.id));
-    const fresh = tracks.filter((track) => !existing.has(track.id));
+    const fresh = freshTracks(player.queue, tracks);
     if (!fresh.length) {
       toast('Live: новых треков не нашлось', 'warn');
       return;
     }
     player.appendTracks(fresh);
+    liveRefill.clearBackoff();
+    refreshQueuePanel();
     await player.next(true);
   } catch (error) {
     if (!handleAuthError(error)) toast(error.message, 'error');

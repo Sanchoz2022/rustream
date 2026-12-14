@@ -251,15 +251,17 @@ export function updatePlay(playId, positionMs, completed = false) {
   });
 }
 
-export async function createLiveSession(mode) {
+export async function createLiveSession(mode, count = 20) {
+  const body = { count };
+  if (mode) body.mode = mode;
   const data = await jsonFetch('/api/live/session', {
     method: 'POST',
-    body: JSON.stringify(mode ? { mode } : {}),
+    body: JSON.stringify(body),
   });
   return { sessionId: data.session_id, mode: data.mode, tracks: data.tracks || [] };
 }
 
-export async function getLiveSessionNext(sessionId, count = 8) {
+export async function getLiveSessionNext(sessionId, count = 20) {
   const data = await jsonFetch(
     `/api/live/session/${encodeURIComponent(sessionId)}/next?count=${count}`,
   );

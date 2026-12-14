@@ -146,6 +146,9 @@ pub struct LiveSessionRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub seed: Option<LiveSeed>,
+    /// Сколько треков в первой порции (1..=50, по умолчанию 20).
+    #[serde(default)]
+    pub count: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -186,11 +189,16 @@ pub async fn api_live_session_create(
     );
     let mode = requested.or(default_mode).unwrap_or(live::Mode::Mixed);
     let seed = request.as_ref().and_then(|request| request.seed.as_ref());
+    let count = request
+        .as_ref()
+        .and_then(|request| request.count)
+        .unwrap_or(live::DEFAULT_BATCH);
 
     match live::create_session(
         &db,
         &user.user_id,
         mode,
+        count,
         seed.map(|seed| seed.seed_type.as_str()),
         seed.map(|seed| seed.id.as_str()),
         Some(&state),
