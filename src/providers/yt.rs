@@ -25,6 +25,37 @@ pub struct YtProvider {
 }
 
 impl YtProvider {
+    /// Compatibility page for old clients. Never expose another user's activity.
+    pub async fn recent_catalog(&self, user: &str) -> ProviderResult<Artist> {
+        if !self.config.ytm_enabled {
+            return Err(ProviderError::NotFound("YouTube Music not enabled".into()));
+        }
+        let albums:Vec<YtmAlbum>=sqlx::query_as(
+                "WITH recent AS (
+                    SELECT item_id id,opened_at ts FROM ytm_opened WHERE user_id=?1
+                    UNION ALL SELECT item_id,created_at FROM stars WHERE user_id=?1
+                    UNION ALL SELECT track_id,started_at FROM plays WHERE user_id=?1
+                    UNION ALL SELECT 'ytm-'||video_id,confirmed_at FROM ytm_liked WHERE user_id=?1
+                ), activity AS (
+                    SELECT coalesce(t.catalog_id,r.id) id,max(r.ts) ts FROM recent r
+                    LEFT JOIN ytm_tracks t ON t.video_id=CASE WHEN r.id LIKE 'ytm-%' THEN substr(r.id,5) WHEN r.id LIKE 'yt:%' THEN substr(r.id,4) END GROUP BY 1
+                )
+                SELECT a.album_id id,a.title album,a.artist,a.artist_id,a.year,a.genre,a.track_count,
+                       a.duration_ms,a.created_at,a.browse_id
+                FROM ytm_albums a LEFT JOIN activity b ON b.id=a.album_id
+                WHERE a.track_count>0 ORDER BY b.ts DESC,a.synced_at DESC,a.album_id LIMIT ?2")
+                .bind(user).bind(ROOT_ALBUM_LIMIT as i64).fetch_all(&self.db).await.map_err(|e|ProviderError::Internal(e.to_string()))?;
+        let album_count = albums.len() as i64;
+        Ok(Artist {
+            id: ytm::ARTIST_ID.to_string(),
+            name: YTM_ARTIST_NAME.to_string(),
+            album_count,
+            cover_art: ytm::ARTIST_ID.to_string(),
+            artist_image_url: None,
+            albums: albums.iter().map(|a| self.ytm_album_to_album(a)).collect(),
+        })
+    }
+
     pub fn new(db: SqlitePool, ytm: Arc<YtmState>, config: Config) -> Self {
         Self {
             db,
@@ -37,10 +68,6 @@ impl YtProvider {
 
     fn make_track_id(&self, video_id: &str) -> String {
         format!("{}{}", ytm::ID_PREFIX, video_id)
-    }
-
-    fn make_album_id(&self, artist: &str, album: &str) -> String {
-        ytm::album_id_for(artist, album)
     }
 
     fn make_artist_id(&self, artist: &str) -> String {
@@ -101,11 +128,11 @@ impl YtProvider {
             id: self.make_track_id(&meta.video_id),
             title: meta.title.clone(),
             artist: meta.artist.clone(),
-            artist_id: self.make_artist_id(&meta.artist),
+            artist_id: meta.artist_id.clone(),
             album: meta.album.clone(),
-            album_id: self.make_album_id(&meta.artist, &meta.album),
+            album_id: meta.album_id.clone(),
             duration_secs: meta.duration_ms / 1000,
-            track_number: None,
+            track_number: meta.track,
             year: meta.year,
             genre: meta.genre.clone(),
             cover_art: self.make_track_id(&meta.video_id),
@@ -121,7 +148,7 @@ impl YtProvider {
 
     fn ytm_album_to_album(&self, album: &YtmAlbum) -> Album {
         Album {
-            id: self.make_album_id(&album.artist, &album.album),
+            id: album.id.clone(),
             name: album.album.clone(),
             artist: album.artist.clone(),
             artist_id: match ytm::canonical_id(&album.artist_id) {
@@ -140,7 +167,7 @@ impl YtProvider {
 
     fn ytm_artist_to_artist(&self, artist: &YtmArtist) -> Artist {
         Artist {
-            id: self.make_artist_id(&artist.name),
+            id: artist.artist_id.clone(),
             name: artist.name.clone(),
             album_count: 0, // Will be filled by caller
             cover_art: artist.artist_id.clone(),
@@ -157,7 +184,7 @@ impl YtProvider {
 // We need to import this constant from ytm
 const YTM_ARTIST_NAME: &str = "YouTube Music";
 /// Старый id `ytm` сохраняется, но отдаёт усечённый каталог.
-const ROOT_ALBUM_LIMIT: usize = 500;
+const ROOT_ALBUM_LIMIT: usize = 200;
 /// Одна группа букв: примерно 70–90 КБ ответа.
 const GROUP_ALBUM_LIMIT: usize = 200;
 
@@ -203,19 +230,26 @@ impl Provider for YtProvider {
                         .map(|artist| self.ytm_artist_to_artist(artist))
                         .collect();
 
-                if let Ok(remote) =
-                    ytm::innertube::search_albums(&self.ytm.client, &[], query, catalog_limit).await
-                {
+                // Keep the shadow results even when YouTube is offline.
+                let budget = Duration::from_millis(1200);
+                let (remote_albums, remote_artists) = tokio::join!(
+                    timeout(
+                        budget,
+                        ytm::innertube::search_albums(&self.ytm.client, &[], query, catalog_limit)
+                    ),
+                    timeout(
+                        budget,
+                        ytm::innertube::search_artists(&self.ytm.client, &[], query, catalog_limit)
+                    )
+                );
+                if let Ok(Ok(remote)) = remote_albums {
                     for album in &remote {
                         if let Ok(stored) = ytm::remember_search_album(&self.db, album).await {
                             albums.push(self.ytm_album_to_album(&stored));
                         }
                     }
                 }
-                if let Ok(remote) =
-                    ytm::innertube::search_artists(&self.ytm.client, &[], query, catalog_limit)
-                        .await
-                {
+                if let Ok(Ok(remote)) = remote_artists {
                     for artist in &remote {
                         if let Ok(stored) = ytm::remember_search_artist(&self.db, artist).await {
                             artists.push(self.ytm_artist_to_artist(&stored));
@@ -281,15 +315,18 @@ impl Provider for YtProvider {
             .await
             .ok_or_else(|| ProviderError::NotFound("Album not found".into()))?;
 
-        let tracks = ytm::album_tracks_struct(&self.db, "", &ytm_album.artist, &ytm_album.album)
-            .await
-            .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+        let tracks =
+            ytm::album_tracks_struct(&self.db, &ytm_album.id, &ytm_album.artist, &ytm_album.album)
+                .await
+                .map_err(|e| ProviderError::Upstream(e.to_string()))?;
 
         let mut album = self.ytm_album_to_album(&ytm_album);
         album.tracks = tracks
             .into_iter()
             .map(|t| {
                 let meta = TrackMeta {
+                    album_id: ytm_album.id.clone(),
+                    artist_id: ytm_album.artist_id.clone(),
                     video_id: t.video_id,
                     title: t.title,
                     artist: t.artist,
@@ -340,26 +377,8 @@ impl Provider for YtProvider {
             });
         }
 
-        // «YouTube Music» — виртуальный артист: весь каталог из теневой БД.
-        // Ответ усечён: 14 000 альбомов одним куском клиент не переварит,
-        // полный каталог доступен через группы букв.
         if self.is_catalog_root(&artist_id) {
-            let albums = ytm::albums(&self.db)
-                .await
-                .map_err(|e| ProviderError::Upstream(e.to_string()))?;
-            let album_count = albums.len() as i64;
-            return Ok(Artist {
-                id: ytm::ARTIST_ID.to_string(),
-                name: YTM_ARTIST_NAME.to_string(),
-                album_count,
-                cover_art: ytm::ARTIST_ID.to_string(),
-                artist_image_url: None,
-                albums: albums
-                    .iter()
-                    .take(ROOT_ALBUM_LIMIT)
-                    .map(|a| self.ytm_album_to_album(a))
-                    .collect(),
-            });
+            return self.recent_catalog("").await;
         }
 
         // Обновляем артиста из YT Music; без сети отдаём то, что уже
@@ -562,8 +581,8 @@ impl Provider for YtProvider {
         .into_iter()
         .collect();
 
-        let tracks: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
-            "SELECT video_id, title, artist, album, duration_ms, created_at
+        let tracks: Vec<(String, String, String, String, i64, i64,String,String)> = sqlx::query_as(
+            "SELECT video_id, title, artist, album, duration_ms, created_at,catalog_id,coalesce((SELECT artist_id FROM ytm_albums WHERE album_id=catalog_id),'')
              FROM ytm_tracks
              WHERE video_id NOT IN (SELECT item_id FROM dislikes WHERE user_id = ? AND item_type = 'track')
              ORDER BY RANDOM() LIMIT ?"
@@ -575,12 +594,14 @@ impl Provider for YtProvider {
         .map_err(|e| ProviderError::Internal(e.to_string()))?;
 
         let mut result = Vec::new();
-        for (video_id, title, artist, album, duration_ms, created) in tracks {
+        for (video_id, title, artist, album, duration_ms, created, album_id, artist_id) in tracks {
             let id = self.make_track_id(&video_id);
             if disliked.contains(&id) || result.len() >= count {
                 continue;
             }
             let meta = TrackMeta {
+                album_id,
+                artist_id,
                 video_id,
                 title,
                 artist,
@@ -675,13 +696,13 @@ impl Provider for YtProvider {
             .into_iter()
             .map(
                 |(id, title, artist, artist_id, count, duration, year, genre, created)| Album {
-                    id: self.make_album_id(&artist, &title),
+                    id: id.clone(),
                     name: title,
                     artist: artist.clone(),
                     artist_id: if artist_id.is_empty() {
-                        self.make_artist_id(YTM_ARTIST_NAME)
+                        self.make_artist_id(&artist)
                     } else {
-                        self.make_artist_id(&artist_id)
+                        artist_id
                     },
                     track_count: count,
                     duration_secs: duration / 1000,

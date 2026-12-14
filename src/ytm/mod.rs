@@ -4,6 +4,7 @@
 
 #![allow(clippy::type_complexity)]
 
+pub mod catalog;
 pub mod cookies;
 pub mod innertube;
 pub mod sidecar;
@@ -253,6 +254,11 @@ pub fn video_id(id: &str) -> Option<&str> {
 /// Трек из ответа sidecar в общую форму `Song`.
 fn song_from_sidecar(track: sidecar::Track) -> Song {
     Song {
+        credits: track
+            .artists
+            .iter()
+            .map(|a| (a.name.clone(), a.id.clone()))
+            .collect(),
         video_id: track.video_id,
         title: track.title,
         artist: sidecar::join_artists(&track.artists),
@@ -518,6 +524,7 @@ async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<
         .into_iter()
         .map(
             |(video_id, title, artist, album, duration_ms, thumbnail, year, track)| Song {
+                credits: vec![],
                 video_id,
                 title,
                 artist,
@@ -646,12 +653,13 @@ pub async fn search_shadow_artists(
     let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
         "SELECT artist_id, browse_id, name, thumbnail, description, created_at
          FROM ytm_artists
-         WHERE trim(name) != '' AND name LIKE ?1
+         WHERE trim(name) NOT IN ('','YouTube Music') AND (name LIKE ?1 OR name_key LIKE ?3)
          ORDER BY name COLLATE NOCASE
          LIMIT ?2",
     )
     .bind(&pattern)
     .bind(limit.clamp(1, 100) as i64)
+    .bind(pattern.to_lowercase())
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -673,22 +681,31 @@ pub async fn search_shadow_artists(
 /// открывался по каноническому id, не дожидаясь импорта треков.
 pub async fn remember_search_album(db: &SqlitePool, album: &innertube::Album) -> Result<YtmAlbum> {
     let now = chrono::Utc::now().timestamp();
-    let artist_id = artist_id_for(&album.artist);
-    if !album.artist.is_empty() {
-        sqlx::query(
-            "INSERT INTO ytm_artists
-                 (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
-             VALUES (?, '', ?, '', '', ?, ?)
-             ON CONFLICT (artist_id) DO NOTHING",
-        )
-        .bind(&artist_id)
-        .bind(&album.artist)
-        .bind(now)
-        .bind(now)
-        .execute(db)
-        .await?;
+    let mut tx = db.begin().await?;
+    let name = if album.artist_id.is_empty() {
+        catalog::split_names(&album.artist)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    } else {
+        album.artist.clone()
+    };
+    if name.is_empty() || name == ARTIST_NAME {
+        return Err(anyhow!("missing artist"));
     }
-    let id = album_id_for(&album.artist, &album.title);
+    let artist_id = catalog::artist(&mut tx, &name, &album.artist_id, now).await?;
+    if !album.release_type.is_empty() && !album.browse_id.is_empty() {
+        sqlx::query("UPDATE ytm_albums SET release_type=? WHERE browse_id=?")
+            .bind(&album.release_type)
+            .bind(&album.browse_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if album.track_count <= 0 {
+        tx.commit().await?;
+        return Err(anyhow!("unconfirmed search album"));
+    }
+    let id = catalog::identity(&mut tx, &name, &album.title, &album.browse_id, "").await?;
     sqlx::query(
         "INSERT INTO ytm_albums
              (album_id, browse_id, title, artist, artist_id, year, track_count,
@@ -703,20 +720,22 @@ pub async fn remember_search_album(db: &SqlitePool, album: &innertube::Album) ->
     .bind(&id)
     .bind(&album.browse_id)
     .bind(&album.title)
-    .bind(&album.artist)
+    .bind(&name)
     .bind(&artist_id)
     .bind(album.year)
     .bind(album.track_count)
     .bind(&album.thumbnail)
     .bind(now)
     .bind(now)
-    .execute(db)
-    .await?;
+    .execute(&mut *tx).await?;
+    sqlx::query("UPDATE ytm_albums SET identity_key=?,release_type=coalesce(nullif(?,''),release_type) WHERE album_id=?")
+    .bind(album_id_for(&normalize_key(&name),&normalize_key(&album.title))).bind(&album.release_type).bind(&id).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(YtmAlbum {
         id,
         browse_id: album.browse_id.clone(),
         album: album.title.clone(),
-        artist: album.artist.clone(),
+        artist: name,
         artist_id,
         year: album.year,
         genre: None,
@@ -733,7 +752,8 @@ pub async fn remember_search_artist(
     artist: &innertube::Artist,
 ) -> Result<YtmArtist> {
     let now = chrono::Utc::now().timestamp();
-    let artist_id = artist_id_for(&artist.name);
+    let mut tx = db.begin().await?;
+    let artist_id = catalog::artist(&mut tx, &artist.name, &artist.browse_id, now).await?;
     sqlx::query(
         "INSERT INTO ytm_artists
              (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
@@ -750,8 +770,8 @@ pub async fn remember_search_artist(
     .bind(&artist.description)
     .bind(now)
     .bind(now)
-    .execute(db)
-    .await?;
+    .execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(YtmArtist {
         artist_id,
         browse_id: artist.browse_id.clone(),
@@ -832,59 +852,14 @@ async fn remember(db: &SqlitePool, songs: &[Song]) -> Result<()> {
         .execute(&mut *tx)
         .await?;
 
-        // browse_id закрепляется при первом появлении: поиск может вернуть
-        // другое издание того же альбома, и якорь каталога должен оставаться
-        // стабильным.
-        // Обновляем каталог альбомов, если есть album_id (browse_id InnerTube)
-        if !song.album_id.is_empty() && !song.album.is_empty() {
-            let album_id = album_id_for(&song.artist, &song.album);
-            let artist_id = artist_id_for(&song.artist);
-            sqlx::query(
-                "INSERT INTO ytm_albums
-                     (album_id, browse_id, title, artist, artist_id, year, track_count,
-                      duration_ms, thumbnail, created_at, synced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
-                 ON CONFLICT (album_id) DO UPDATE SET
-                     browse_id = CASE WHEN ytm_albums.browse_id != '' THEN ytm_albums.browse_id ELSE excluded.browse_id END,
-                     year = CASE WHEN excluded.year IS NOT NULL THEN excluded.year ELSE ytm_albums.year END,
-                     thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_albums.thumbnail END,
-                     synced_at = excluded.synced_at",
-            )
-            .bind(&album_id)
-            .bind(&song.album_id)
-            .bind(&song.album)
-            .bind(&song.artist)
-            .bind(&artist_id)
-            .bind(song.year)
-            .bind(&song.thumbnail)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Обновляем каталог артистов. Даже без browse_id (InnerTube его не
-        // всегда отдаёт) строка нужна: по ней открывается страница артиста
-        // `ytm-artist-…`, на которую ссылаются треки и альбомы.
-        if !song.artist.is_empty() && song.artist != ARTIST_NAME {
-            let artist_id = artist_id_for(&song.artist);
-            sqlx::query(
-                "INSERT INTO ytm_artists (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
-                 VALUES (?, ?, ?, ?, '', ?, ?)
-                 ON CONFLICT (artist_id) DO UPDATE SET
-                     browse_id = CASE WHEN ytm_artists.browse_id != '' THEN ytm_artists.browse_id ELSE excluded.browse_id END,
-                     thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_artists.thumbnail END,
-                     synced_at = excluded.synced_at",
-            )
-            .bind(&artist_id)
-            .bind(&song.artist_id)
-            .bind(&song.artist)
-            .bind(&song.thumbnail)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let credits = if song.credits.is_empty() && !song.artist_id.is_empty() {
+            vec![(song.artist.clone(), song.artist_id.clone())]
+        } else if song.credits.iter().any(|(_, uc)| !uc.is_empty()) {
+            song.credits.clone()
+        } else {
+            vec![]
+        };
+        catalog::link(&mut tx, &song.video_id, &credits, &song.album_id, now).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -1641,38 +1616,11 @@ fn song_json(song: &Song) -> Value {
     )
 }
 
-/// Трек из теневой БД в форме Subsonic; `starred` приходит из таблицы звёзд.
-fn db_track_json(
-    (video_id, title, artist, album, duration_ms, year, track, created, genre): &(
-        String,
-        String,
-        String,
-        String,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        i64,
-        Option<String>,
-    ),
-    starred: bool,
-) -> Value {
-    track_json(
-        video_id,
-        title,
-        artist,
-        album,
-        *duration_ms,
-        starred,
-        *created,
-        *year,
-        *track,
-        genre.as_deref(),
-    )
-}
-
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct TrackMeta {
+    pub album_id: String,
+    pub artist_id: String,
     pub video_id: String,
     pub title: String,
     pub artist: String,
@@ -1689,6 +1637,8 @@ pub struct TrackMeta {
 /// избранное должно показывать его хотя бы видео-id, а не терять целиком.
 pub fn placeholder_meta(video_id: &str) -> TrackMeta {
     TrackMeta {
+        album_id: String::new(),
+        artist_id: String::new(),
         video_id: video_id.to_string(),
         title: video_id.to_string(),
         artist: String::new(),
@@ -1713,9 +1663,10 @@ pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
         i64,
         Option<i64>,
         Option<String>,
-        Option<i64>,
+        Option<i64>,String,String,
     )> = sqlx::query_as(
-        "SELECT title, artist, album, duration_ms, thumbnail, created_at, year, genre, track
+        "SELECT title, artist, album, duration_ms, thumbnail, created_at, year, genre, track,catalog_id,
+         coalesce((SELECT artist_id FROM ytm_albums WHERE album_id=catalog_id),'')
          FROM ytm_tracks WHERE video_id = ?",
     )
     .bind(video_id)
@@ -1723,8 +1674,30 @@ pub async fn track_meta(db: &SqlitePool, video_id: &str) -> Option<TrackMeta> {
     .await
     .ok()?;
     row.map(
-        |(title, artist, album, duration_ms, thumbnail, created_at, year, genre, track)| {
+        |(
+            title,
+            artist,
+            album,
+            duration_ms,
+            thumbnail,
+            created_at,
+            year,
+            genre,
+            track,
+            album_id,
+            artist_id,
+        )| {
             TrackMeta {
+                album_id: if album_id.is_empty() {
+                    album_id_for(&artist, &album)
+                } else {
+                    album_id
+                },
+                artist_id: if artist_id.is_empty() {
+                    artist_id_for(&artist)
+                } else {
+                    artist_id
+                },
                 video_id: video_id.to_string(),
                 title,
                 artist,
@@ -1803,7 +1776,7 @@ pub async fn ensure_meta(
 // ---------------------------------------------------------------------------
 
 /// Одна строка виртуального альбома YouTube Music.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct YtmAlbum {
     pub id: String,
     pub browse_id: String,
@@ -1877,7 +1850,7 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
         "SELECT MIN(trim(artist)) AS artist,
                 CASE WHEN trim(album) = '' THEN ?1 ELSE MAX(trim(album)) END AS album_title,
                 COUNT(*), SUM(duration_ms), MIN(created_at), MAX(year), MAX(genre)
-         FROM ytm_tracks
+         FROM ytm_tracks WHERE catalog_id=''
          GROUP BY lower(trim(artist)), lower(trim(album))",
     )
     .bind(NO_ALBUM)
@@ -1930,7 +1903,11 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
     let mut unique: HashMap<(String, String), usize> = HashMap::with_capacity(albums.len());
     let mut deduped: Vec<YtmAlbum> = Vec::with_capacity(albums.len());
     for album in albums {
-        let key = (normalize_key(&album.artist), normalize_key(&album.album));
+        let key = if album.browse_id.is_empty() {
+            (normalize_key(&album.artist), normalize_key(&album.album))
+        } else {
+            (String::new(), album.browse_id.clone())
+        };
         match unique.get(&key) {
             Some(&position) => {
                 let existing = &mut deduped[position];
@@ -1988,7 +1965,7 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
 }
 
 /// Ключ сравнения альбомов: без регистра и повторных пробелов.
-fn normalize_key(value: &str) -> String {
+pub(crate) fn normalize_key(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1996,8 +1973,7 @@ fn normalize_key(value: &str) -> String {
         .to_lowercase()
 }
 
-/// Артисты каталога YouTube Music (строки `ytm_artists`) плюс виртуальный
-/// корень «YouTube Music», под которым лежат все альбомы.
+/// Артисты каталога YouTube Music.
 #[allow(dead_code)]
 pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
     let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
@@ -2008,7 +1984,7 @@ pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
     .fetch_all(db)
     .await?;
 
-    let mut artists: Vec<YtmArtist> = rows
+    let artists: Vec<YtmArtist> = rows
         .into_iter()
         .map(
             |(artist_id, browse_id, name, thumbnail, description, created)| YtmArtist {
@@ -2021,18 +1997,6 @@ pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
             },
         )
         .collect();
-
-    artists.insert(
-        0,
-        YtmArtist {
-            artist_id: ARTIST_ID.to_string(),
-            browse_id: String::new(),
-            name: ARTIST_NAME.to_string(),
-            thumbnail: String::new(),
-            description: String::new(),
-            created_at: chrono::Utc::now().timestamp(),
-        },
-    );
 
     Ok(artists)
 }
@@ -2050,13 +2014,13 @@ pub struct YtmArtist {
 }
 
 /// Обложка виртуального альбома — обложка любого его трека.
-async fn album_cover(db: &SqlitePool, artist: &str, album: &str) -> Option<String> {
+async fn album_cover(db: &SqlitePool, id: &str, artist: &str, album: &str) -> Option<String> {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT video_id FROM ytm_tracks
-         WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))
-         ORDER BY last_used_at DESC LIMIT 1",
+         WHERE catalog_id=? OR (catalog_id='' AND artist = ? AND (album = ? OR (album = '' AND ? = ?)))
+         ORDER BY coalesce(track,999999),video_id LIMIT 1",
     )
-    .bind(artist)
+    .bind(id).bind(artist)
     .bind(album)
     .bind(album)
     .bind(NO_ALBUM)
@@ -2068,12 +2032,7 @@ async fn album_cover(db: &SqlitePool, artist: &str, album: &str) -> Option<Strin
 
 /// Треки виртуального альбома (артист + название альбома) для конкретного
 /// профиля — звёзды личные, метаданные общие.
-pub async fn album_tracks(
-    db: &SqlitePool,
-    user_id: &str,
-    artist: &str,
-    album: &str,
-) -> Result<Vec<Value>> {
+pub async fn album_tracks(db: &SqlitePool, user_id: &str, album: &YtmAlbum) -> Result<Vec<Value>> {
     let star_ids: HashSet<String> =
         sqlx::query_scalar("SELECT item_id FROM stars WHERE user_id = ? AND item_type = 'track'")
             .bind(user_id)
@@ -2083,51 +2042,27 @@ pub async fn album_tracks(
             .into_iter()
             .collect();
 
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        i64,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT video_id, title, artist,
-                CASE WHEN album = '' THEN ? ELSE album END AS album_title,
-                duration_ms, year, track, created_at, genre
-         FROM ytm_tracks
-         WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))
-         ORDER BY COALESCE(track, 999999), title COLLATE NOCASE",
-    )
-    .bind(NO_ALBUM)
-    .bind(artist)
-    .bind(album)
-    .bind(album)
-    .bind(NO_ALBUM)
-    .fetch_all(db)
-    .await?;
-
-    // Поиск и радио приносят альтернативные загрузки («Without Me» с
-    // официального канала, «Till I Collapse» без feat.) — на странице альбома
-    // оставляем каноническую запись. Нумерованные треки треклиста важнее
-    // ненумерованных находок и не схлопываются между собой.
-    let mut seen_titles: HashSet<String> = HashSet::new();
-    Ok(rows
-        .iter()
-        .filter(|row| {
-            let key = canonical_title(&row.1);
-            if row.6.is_some() {
-                seen_titles.insert(key);
-                true
-            } else {
-                seen_titles.insert(key)
-            }
-        })
-        .map(|row| {
-            let id = format!("{ID_PREFIX}{}", row.0);
-            db_track_json(row, star_ids.contains(&id))
+    let tracks = album_tracks_struct(db, &album.id, &album.artist, &album.album).await?;
+    Ok(tracks
+        .into_iter()
+        .map(|t| {
+            let starred = star_ids.contains(&format!("{ID_PREFIX}{}", t.video_id));
+            let mut row = track_json(
+                &t.video_id,
+                &t.title,
+                &t.artist,
+                &album.album,
+                t.duration_secs * 1000,
+                starred,
+                t.created_at,
+                t.year,
+                t.track,
+                t.genre.as_deref(),
+            );
+            row["parent"] = json!(album.id);
+            row["albumId"] = json!(album.id);
+            row["artistId"] = json!(album.artist_id);
+            row
         })
         .collect())
 }
@@ -2135,7 +2070,7 @@ pub async fn album_tracks(
 /// Returns album tracks as proper structs for internal use (providers, etc.).
 pub async fn album_tracks_struct(
     db: &SqlitePool,
-    _user_id: &str,
+    catalog_id: &str,
     artist: &str,
     album: &str,
 ) -> Result<Vec<Song>> {
@@ -2154,10 +2089,10 @@ pub async fn album_tracks_struct(
                 CASE WHEN album = '' THEN ? ELSE album END AS album_title,
                 duration_ms, year, track, created_at, genre
          FROM ytm_tracks
-         WHERE artist = ? AND (album = ? OR (album = '' AND ? = ?))
+         WHERE catalog_id=? OR (catalog_id='' AND artist = ? AND (album = ? OR (album = '' AND ? = ?)))
          ORDER BY COALESCE(track, 999999), title COLLATE NOCASE",
     )
-    .bind(NO_ALBUM)
+    .bind(NO_ALBUM).bind(catalog_id)
     .bind(artist)
     .bind(album)
     .bind(album)
@@ -2173,7 +2108,7 @@ pub async fn album_tracks_struct(
         .into_iter()
         .filter(|row| {
             let key = canonical_title(&row.1);
-            if row.5.is_some() {
+            if row.6.is_some() {
                 seen_titles.insert(key);
                 true
             } else {
@@ -2181,6 +2116,7 @@ pub async fn album_tracks_struct(
             }
         })
         .map(|row| Song {
+            credits: vec![],
             video_id: row.0,
             title: row.1,
             artist: row.2,
@@ -2192,7 +2128,7 @@ pub async fn album_tracks_struct(
             year: row.5,
             track: row.6,
             genre: row.8,
-            created_at: chrono::Utc::now().timestamp(),
+            created_at: row.7,
         })
         .collect())
 }
@@ -2201,7 +2137,7 @@ pub async fn album_tracks_struct(
 pub async fn album_by_id(db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
     let row = sqlx::query_as::<_, (String, String, String, String, String, Option<i64>, Option<String>, i64, i64, i64)>(
         "SELECT album_id, browse_id, title, artist, artist_id, year, genre, track_count, duration_ms, created_at
-         FROM ytm_albums WHERE album_id = ?",
+         FROM ytm_albums WHERE album_id = coalesce((SELECT album_id FROM ytm_album_aliases WHERE old_id=?1),?1)",
     )
     .bind(album_id)
     .fetch_optional(db)
@@ -2305,7 +2241,7 @@ pub async fn albums_by_artist(db: &SqlitePool, artist_id: &str) -> Result<Vec<Yt
         "SELECT album_id, browse_id, title, artist, artist_id, year, genre,
                 track_count, duration_ms, created_at
          FROM ytm_albums
-         WHERE artist_id = ? OR (artist != '' AND artist COLLATE NOCASE = ?)",
+         WHERE track_count>0 AND (artist_id = ? OR (artist_id IN ('','ytm') AND artist COLLATE NOCASE = ?))",
     )
     .bind(artist_id)
     .bind(&name)
@@ -2338,7 +2274,7 @@ pub async fn albums_by_artist(db: &SqlitePool, artist_id: &str) -> Result<Vec<Yt
             "SELECT CASE WHEN album = '' THEN ? ELSE album END AS album_title,
                     COUNT(*), SUM(duration_ms), MIN(created_at), MAX(year), MAX(genre)
              FROM ytm_tracks
-             WHERE artist COLLATE NOCASE = ?
+             WHERE catalog_id='' AND artist COLLATE NOCASE = ?
              GROUP BY album_title",
         )
         .bind(NO_ALBUM)
@@ -2401,7 +2337,7 @@ const ENRICH_TTL: i64 = 7 * 24 * 3600;
 /// old rows cannot be fixed lazily. The background reindexer refreshes every
 /// row whose `meta_version` is lower than this constant once; `sync_album` and
 /// `sync_artist` also bypass their TTL for those rows.
-pub const META_VERSION: i64 = 1;
+pub const META_VERSION: i64 = 2;
 
 /// How many albums the one-shot metadata backfill may handle per batch.
 /// Kept small to avoid rate limits; lazy sync on access handles the rest.
@@ -2481,6 +2417,7 @@ async fn find_artist_browse_id(sidecar: &sidecar::Sidecar, name: &str) -> Option
 /// зависят стабильные Subsonic-id виртуальных альбомов и артистов.
 pub async fn sync_album(state: &YtmState, db: &SqlitePool, album_id: &str) -> Option<YtmAlbum> {
     let mut album = album_by_id(db, album_id).await?;
+    let album_id = album.id.as_str();
     let Some(sidecar) = state.sidecar() else {
         return Some(album);
     };
@@ -2545,26 +2482,14 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
     // album for the whole TTL. Retry on the next visit, but keep the TTL when
     // a genre is already stored.
     let enrich_now = if remote.genre_unavailable { 0 } else { now };
-    let artist_id = if album.artist.is_empty() {
-        album.artist_id.clone()
-    } else {
-        artist_id_for(&album.artist)
-    };
     let mut tx = db.begin().await?;
-    if !album.artist.is_empty() && album.artist != ARTIST_NAME {
-        sqlx::query(
-            "INSERT INTO ytm_artists
-                 (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
-             VALUES (?, '', ?, '', '', ?, ?)
-             ON CONFLICT (artist_id) DO NOTHING",
-        )
-        .bind(&artist_id)
-        .bind(&album.artist)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let (name, uc) = remote
+        .artists
+        .first()
+        .map(|a| (a.name.as_str(), a.id.as_str()))
+        .unwrap_or((&album.artist, ""));
+    let artist_id = catalog::artist(&mut tx, name, uc, now).await?;
+    let id = catalog::identity(&mut tx, name, &album.album, &album.browse_id, &album.id).await?;
     sqlx::query(
         "INSERT INTO ytm_albums
              (album_id, browse_id, title, artist, artist_id, year, genre, track_count,
@@ -2583,10 +2508,10 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
                  ELSE 0 END,
              meta_version = excluded.meta_version",
     )
-    .bind(&album.id)
+    .bind(&id)
     .bind(&album.browse_id)
     .bind(&album.album)
-    .bind(&album.artist)
+    .bind(name)
     .bind(&artist_id)
     .bind(remote.year)
     .bind(genre)
@@ -2600,6 +2525,8 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query("UPDATE ytm_albums SET artist=?,artist_id=?,identity_key=?,release_type=coalesce(nullif(?,''),release_type) WHERE album_id=?")
+    .bind(name).bind(&artist_id).bind(album_id_for(&normalize_key(name),&normalize_key(&album.album))).bind(&remote.album_type).bind(&id).execute(&mut *tx).await?;
     for track in &remote.tracks {
         let title = track.title.trim();
         if track.video_id.is_empty() || title.is_empty() {
@@ -2620,7 +2547,7 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
         )
         .bind(&track.video_id)
         .bind(title)
-        .bind(&album.artist)
+        .bind(if track.artists.is_empty(){name.to_owned()}else{sidecar::join_artists(&track.artists)})
         .bind(&album.album)
         .bind(track.duration_seconds * 1000)
         .bind(&track.thumbnail)
@@ -2631,6 +2558,16 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
         .bind(genre)
         .execute(&mut *tx)
         .await?;
+        for a in &track.artists {
+            if !a.name.is_empty() {
+                catalog::artist(&mut tx, &a.name, &a.id, now).await?;
+            }
+        }
+        sqlx::query("UPDATE ytm_tracks SET catalog_id=? WHERE video_id=?")
+            .bind(&id)
+            .bind(&track.video_id)
+            .execute(&mut *tx)
+            .await?;
     }
 
     // Год и жанр — на все уже известные треки этого альбома. Новые значения
@@ -2638,12 +2575,11 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
     // записанные прежним парсером.
     sqlx::query(
         "UPDATE ytm_tracks SET year = COALESCE(?, year), genre = COALESCE(NULLIF(?, ''), genre)
-         WHERE artist = ? AND album = ?",
+         WHERE catalog_id=?",
     )
     .bind(remote.year)
     .bind(genre)
-    .bind(&album.artist)
-    .bind(&album.album)
+    .bind(&id)
     .execute(&mut *tx)
     .await?;
 
@@ -2832,7 +2768,7 @@ async fn store_artist(db: &SqlitePool, artist: &YtmArtist, remote: &sidecar::Art
     let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE ytm_artists SET
-             name = ?,
+             name = ?, name_key=?,
              browse_id = CASE WHEN ? != '' THEN ? ELSE browse_id END,
              description = CASE WHEN ? != '' THEN ? ELSE description END,
              thumbnail = CASE WHEN ? != '' THEN ? ELSE thumbnail END,
@@ -2841,6 +2777,7 @@ async fn store_artist(db: &SqlitePool, artist: &YtmArtist, remote: &sidecar::Art
          WHERE artist_id = ?",
     )
     .bind(&name)
+    .bind(normalize_key(&name))
     .bind(&artist.browse_id)
     .bind(&artist.browse_id)
     .bind(&remote.description)
@@ -2858,28 +2795,17 @@ async fn store_artist(db: &SqlitePool, artist: &YtmArtist, remote: &sidecar::Art
         if album.browse_id.is_empty() || title.is_empty() {
             continue;
         }
-        let album_id = album_id_for(&name, title);
-        sqlx::query(
-            "INSERT INTO ytm_albums
-                 (album_id, browse_id, title, artist, artist_id, year, track_count,
-                  duration_ms, thumbnail, created_at, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
-             ON CONFLICT (album_id) DO UPDATE SET
-                 browse_id = CASE WHEN excluded.browse_id != '' THEN excluded.browse_id ELSE ytm_albums.browse_id END,
-                 year = COALESCE(ytm_albums.year, excluded.year),
-                 thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_albums.thumbnail END",
-        )
-        .bind(&album_id)
-        .bind(&album.browse_id)
-        .bind(title)
-        .bind(&name)
-        .bind(&artist.artist_id)
-        .bind(album.year)
-        .bind(&album.thumbnail)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        let kind = if album.album_type.is_empty()
+            && remote
+                .singles
+                .iter()
+                .any(|a| a.browse_id == album.browse_id)
+        {
+            "single"
+        } else {
+            &album.album_type
+        };
+        sqlx::query("UPDATE ytm_albums SET release_type=coalesce(nullif(?,''),release_type),year=coalesce(year,?) WHERE browse_id=?").bind(kind).bind(album.year).bind(&album.browse_id).execute(&mut *tx).await?;
     }
 
     tx.commit().await?;
@@ -2952,7 +2878,7 @@ fn cover_response(data: Vec<u8>, mime: &str) -> Response {
         .unwrap()
 }
 
-async fn serve_cover_url(
+pub(crate) async fn serve_cover_url(
     state: &YtmState,
     config: &Config,
     thumbnail: &str,
@@ -3023,7 +2949,19 @@ pub async fn serve_album_cover(
     let Some(album) = album_by_id(db, album_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(video_id) = album_cover(db, &album.artist, &album.album).await else {
+    let thumbnail: Option<String> =
+        sqlx::query_scalar("SELECT thumbnail FROM ytm_albums WHERE album_id=? AND thumbnail!=''")
+            .bind(&album.id)
+            .fetch_optional(db)
+            .await
+            .unwrap_or_default();
+    if let Some(url) = thumbnail {
+        let response = serve_cover_url(state, config, &url, size).await;
+        if response.status().is_success() {
+            return response;
+        }
+    }
+    let Some(video_id) = album_cover(db, &album.id, &album.artist, &album.album).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     serve_cover(state, config, db, user_id, &video_id, size).await
@@ -3987,6 +3925,7 @@ mod tests {
     async fn shadow_db_remember_and_meta_roundtrip() {
         let db = crate::db::test_pool().await;
         let songs = vec![Song {
+            credits: vec![],
             video_id: "9bZkp7q19f0".into(),
             title: "Gangnam Style".into(),
             artist: "PSY".into(),
@@ -4019,7 +3958,7 @@ mod tests {
         assert_eq!(albums.len(), 1);
         assert_eq!(albums[0].album, "Psy 6");
         assert_eq!(albums[0].track_count, 1);
-        let tracks = album_tracks(&db, "u", "PSY", "Psy 6").await.unwrap();
+        let tracks = album_tracks(&db, "u", &albums[0]).await.unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0]["albumId"], albums[0].id);
         assert_eq!(tracks[0]["artistId"], artist_id_for("PSY"));
@@ -4029,6 +3968,7 @@ mod tests {
     async fn remember_does_not_downgrade_good_metadata() {
         let db = crate::db::test_pool().await;
         let good = Song {
+            credits: vec![],
             video_id: "9bZkp7q19f0".into(),
             title: "Karma Police".into(),
             artist: "Radiohead".into(),
@@ -4070,6 +4010,7 @@ mod tests {
     async fn remember_never_changes_artist_or_album() {
         let db = crate::db::test_pool().await;
         let first = Song {
+            credits: vec![],
             video_id: "9bZkp7q19f0".into(),
             title: "Gangnam Style".into(),
             artist: "PSY".into(),
@@ -4109,6 +4050,7 @@ mod tests {
         // Плейсхолдер «YouTube Music» и пустой альбом не «настоящие» значения:
         // парсинг заполняет их, но настоящее значение снова не меняет.
         let radio = Song {
+            credits: vec![],
             video_id: "aaaaaaaaaaa".into(),
             title: "Mixed Track".into(),
             artist: ARTIST_NAME.into(),
@@ -4157,6 +4099,7 @@ mod tests {
     async fn shadow_search_matches_and_sorts() {
         let db = crate::db::test_pool().await;
         let song = |id: &str, title: &str, artist: &str, album: &str| Song {
+            credits: vec![],
             video_id: id.into(),
             title: title.into(),
             artist: artist.into(),
@@ -4430,6 +4373,7 @@ mod tests {
             created_at: 1,
         };
         let remote = |genre: &str, year: i64, number: i64| sidecar::Album {
+            album_type: String::new(),
             title: album.album.clone(),
             year: Some(year),
             genre: Some(genre.into()),
@@ -4534,6 +4478,7 @@ mod tests {
         remember(
             &db,
             &[Song {
+                credits: vec![],
                 video_id: "9bZkp7q19f0".into(),
                 title: "Gangnam Style".into(),
                 artist: "PSY".into(),

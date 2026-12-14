@@ -24,6 +24,9 @@ scan_interval_secs = 300
 # YouTube Music, привязанный к профилям: каждый пользователь подключает свои
 # cookies на странице «Профиль». Cookies хранятся в базе в зашифрованном виде.
 ytm_enabled = true
+# interacted или all
+ytm_visibility = "interacted"
+ytm_artist_exceptions = ["Tyler, The Creator", "Earth, Wind & Fire", "Crosby, Stills & Nash"]
 # Путь к yt-dlp (в Docker-образе он уже установлен)
 ytdlp_path = "yt-dlp"
 # Кэш audio, разложенный по пользователям; старые файлы вытесняются

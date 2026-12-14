@@ -80,6 +80,10 @@ async fn main() -> Result<()> {
         std::env::set_var("RUSTREAM_STATIC_DIR", &config.static_dir);
     }
 
+    let _ = ytm::catalog::EXCEPTIONS.set(config.ytm_artist_exceptions.clone());
+    if std::env::args().nth(1).as_deref() == Some("--ytm-diagnose") {
+        return ytm::catalog::diagnose(&config.db_path).await;
+    }
     let db = db::init(&config.db_path).await?;
     db::run_migrations(&db).await?;
     auth::ensure_admin(&db).await?;

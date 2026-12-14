@@ -403,6 +403,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ("users", "ytm_updated_at", "INTEGER"),
         ("users", "scrobble_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("users", "scrobble_ytm", "INTEGER NOT NULL DEFAULT 1"),
+        ("ytm_tracks", "catalog_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ytm_albums", "identity_key", "TEXT NOT NULL DEFAULT ''"),
+        ("ytm_albums", "release_type", "TEXT NOT NULL DEFAULT ''"),
+        ("ytm_artists", "name_key", "TEXT NOT NULL DEFAULT ''"),
         ("ytm_tracks", "year", "INTEGER"),
         ("ytm_tracks", "track", "INTEGER"),
         ("ytm_tracks", "genre", "TEXT"),
@@ -456,65 +460,9 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         .execute(pool)
         .await?;
 
-    backfill_ytm_catalog(pool).await?;
+    crate::ytm::catalog::migrate(pool).await?;
 
     tracing::info!("Database migrations completed");
-    Ok(())
-}
-
-/// Каталог YouTube Music появился вместе с колонками `year`/`track`. Старые
-/// треки теневой БД знают только названия артиста и альбома, поэтому для них
-/// создаются записи каталога с теми же id, что использует Subsonic-каталог.
-/// Операция идемпотентна: повторный запуск ничего не меняет.
-async fn backfill_ytm_catalog(pool: &SqlitePool) -> Result<()> {
-    let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT artist,
-                CASE WHEN album = '' THEN ? ELSE album END AS album_title,
-                COUNT(*), COALESCE(SUM(duration_ms), 0), MIN(created_at)
-         FROM ytm_tracks GROUP BY artist, album_title",
-    )
-    .bind(crate::ytm::NO_ALBUM)
-    .fetch_all(pool)
-    .await?;
-
-    let now = chrono::Utc::now().timestamp();
-    let mut tx = pool.begin().await?;
-    for (artist, album, count, duration_ms, created) in rows {
-        let album_id = crate::ytm::album_id_for(&artist, &album);
-        let artist_id = crate::ytm::artist_id_for(&artist);
-        sqlx::query(
-            "INSERT INTO ytm_albums
-                 (album_id, browse_id, title, artist, artist_id, year, track_count,
-                  duration_ms, thumbnail, created_at, synced_at)
-             VALUES (?, '', ?, ?, ?, NULL, ?, ?, '', ?, ?)
-             ON CONFLICT (album_id) DO UPDATE SET
-                 track_count = excluded.track_count,
-                 duration_ms = excluded.duration_ms",
-        )
-        .bind(&album_id)
-        .bind(&album)
-        .bind(&artist)
-        .bind(&artist_id)
-        .bind(count)
-        .bind(duration_ms)
-        .bind(created)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO ytm_artists (artist_id, browse_id, name, thumbnail, description, created_at, synced_at)
-             VALUES (?, '', ?, '', '', ?, ?)
-             ON CONFLICT (artist_id) DO NOTHING",
-        )
-        .bind(&artist_id)
-        .bind(&artist)
-        .bind(created)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
     Ok(())
 }
 
