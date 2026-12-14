@@ -299,7 +299,10 @@ impl YtProvider {
         // `artist_album_count` знает его имя и отдаёт то же число, что страница
         // артиста, — живой поиск и теневая БД не расходятся.
         let mut artist_rows = Vec::with_capacity(artists.len());
-        for artist in artists.iter().filter(|artist| !artist.name.trim().is_empty()) {
+        for artist in artists
+            .iter()
+            .filter(|artist| !artist.name.trim().is_empty())
+        {
             let row = match ytm::remember_search_artist(&self.db, artist).await {
                 Ok(row) => row,
                 Err(error) => {

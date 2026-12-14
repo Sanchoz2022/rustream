@@ -762,8 +762,9 @@ async fn shadow_artists(
     let short = like_short(query);
     let pattern = like_pattern(query, short);
     let by_name = like_column("ar.name", short);
-    let rows: Vec<(String, String, String, String, String, i64, i64, i64)> = sqlx::query_as(&format!(
-        "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
+    let rows: Vec<(String, String, String, String, String, i64, i64, i64)> =
+        sqlx::query_as(&format!(
+            "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
                 ar.created_at,
                 (SELECT COUNT(*) FROM plays p JOIN ytm_tracks t
                    ON p.track_id = 'ytm-' || t.video_id
@@ -773,11 +774,11 @@ async fn shadow_artists(
          WHERE trim(ar.name) != '' AND {by_name}
          ORDER BY ar.name COLLATE NOCASE
          LIMIT ?2",
-    ))
-    .bind(&pattern)
-    .bind(limit.clamp(1, 100) as i64)
-    .fetch_all(db)
-    .await?;
+        ))
+        .bind(&pattern)
+        .bind(limit.clamp(1, 100) as i64)
+        .fetch_all(db)
+        .await?;
 
     // Счётчик — тот же, что на странице артиста, одним запросом на всю выдачу.
     let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
@@ -2410,11 +2411,10 @@ pub async fn artist_is_visible(
     if artist_album_count(db, artist_id).await? > 0 {
         return Ok(true);
     }
-    let tracks: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ytm_tracks WHERE artist = ?1")
-            .bind(name)
-            .fetch_one(db)
-            .await?;
+    let tracks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ytm_tracks WHERE artist = ?1")
+        .bind(name)
+        .fetch_one(db)
+        .await?;
     Ok(tracks > 0)
 }
 
@@ -2431,7 +2431,8 @@ pub async fn artist_album_counts(
     }
     let ids: Vec<String> = counts.keys().cloned().collect();
 
-    let mut query = QueryBuilder::new("SELECT artist_id, name FROM ytm_artists WHERE artist_id IN (");
+    let mut query =
+        QueryBuilder::new("SELECT artist_id, name FROM ytm_artists WHERE artist_id IN (");
     let mut separated = query.separated(", ");
     for id in &ids {
         separated.push_bind(id);
@@ -4885,7 +4886,10 @@ mod tests {
     #[tokio::test]
     async fn search_hides_artists_without_any_content() {
         let db = crate::db::test_pool().await;
-        for (id, name) in [("ytm-artist-ghost", "Ghost"), ("ytm-artist-singer", "Singer")] {
+        for (id, name) in [
+            ("ytm-artist-ghost", "Ghost"),
+            ("ytm-artist-singer", "Singer"),
+        ] {
             sqlx::query(
                 "INSERT INTO ytm_artists (artist_id, name, created_at, synced_at)
                  VALUES (?, ?, 1, 1)",
@@ -5017,7 +5021,9 @@ mod tests {
         assert_eq!(live.album_count, 14, "живой путь после remember");
 
         assert_eq!(artist_by_id(&db, &id).await.unwrap().album_count, 14);
-        let counts = artist_album_counts(&db, &[id.clone()]).await.unwrap();
+        let counts = artist_album_counts(&db, std::slice::from_ref(&id))
+            .await
+            .unwrap();
         assert_eq!(counts[&id], 14, "пакетный счётчик для списков");
     }
 

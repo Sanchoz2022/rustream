@@ -634,7 +634,10 @@ async fn load_index(
         let ids: Vec<String> = remote.iter().map(|r| r.0.clone()).collect();
         let counts = crate::ytm::artist_album_counts(db, &ids)
             .await
-            .map_err(|e|{tracing::error!("index: {e}");fail(0,"Database error")})?;
+            .map_err(|e| {
+                tracing::error!("index: {e}");
+                fail(0, "Database error")
+            })?;
         for (id, name, _, visible) in remote {
             let count = counts.get(&id).copied().unwrap_or(0);
             let key = crate::ytm::normalize_key(&name);
