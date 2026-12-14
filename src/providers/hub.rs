@@ -5,17 +5,30 @@ use super::*;
 use crate::config::Config;
 use sqlx::SqlitePool;
 use std::sync::Arc;
+use tracing::warn;
 
 pub struct Hub {
     local: Arc<LocalProvider>,
     yt: Arc<YtProvider>,
+    live: Arc<dyn LiveSearch>,
 }
 
 impl Hub {
     pub fn new(db: SqlitePool, ytm: Arc<YtmState>, config: Config) -> Self {
         let local = Arc::new(LocalProvider::new(db.clone()));
         let yt = Arc::new(YtProvider::new(db, ytm, config));
-        Self { local, yt }
+        Self {
+            local,
+            yt,
+            live: Arc::new(InnerTubeLive),
+        }
+    }
+
+    /// Подменяет живой InnerTube-поиск: тесты проверяют бюджет времени без
+    /// сети.
+    pub fn with_live(mut self, live: Arc<dyn LiveSearch>) -> Self {
+        self.live = live;
+        self
     }
 
     pub fn local(&self) -> &LocalProvider {
@@ -58,55 +71,87 @@ impl Hub {
         (provider, normalized)
     }
 
-    /// Search across all providers in parallel and merge results
+    /// Поиск по всем источникам. Теневая БД отдаётся сразу, живой InnerTube
+    /// (альбомы и артисты) идёт параллельно со своим бюджетом времени;
+    /// найденное им запоминается в каталог фоновой задачей. Порядок —
+    /// релевантность, затем число прослушиваний; дубли убираются без
+    /// пересортировки по алфавиту.
     pub async fn search(&self, query: &str, limit: usize) -> ProviderResult<SearchResult> {
-        let local_limit = limit;
-        let yt_limit = limit;
+        let shadow = self.yt.shadow_search(query, limit);
+        let live = tokio::time::timeout(
+            super::yt::LIVE_SEARCH_TIMEOUT,
+            self.live.search(self.yt.as_ref(), query, limit),
+        );
+        let local = self.local.search(query, limit);
 
-        let (local_result, yt_result) =
-            tokio::join!(self.local.search(query, local_limit), async {
-                // YT search with shorter timeout for better UX
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    self.yt.search(query, yt_limit),
-                )
+        let (shadow, live, local) = tokio::join!(shadow, live, local);
+
+        let mut tracks: Vec<(Track, i64)> = Vec::new();
+        let mut albums: Vec<(Album, i64)> = Vec::new();
+        let mut artists: Vec<(Artist, i64)> = Vec::new();
+
+        match shadow {
+            Ok(hits) => {
+                tracks.extend(hits.tracks);
+                albums.extend(hits.albums);
+                artists.extend(hits.artists);
+            }
+            Err(error) => warn!("shadow search failed: {}", error),
+        }
+        if let Ok(Ok(found)) = live {
+            tracks.extend(found.tracks.into_iter().map(|track| (track, 0)));
+            albums.extend(found.albums.into_iter().map(|album| (album, 0)));
+            artists.extend(found.artists.into_iter().map(|artist| (artist, 0)));
+        }
+        if let Ok(found) = local {
+            let ids: Vec<String> = found
+                .tracks
+                .iter()
+                .map(|track| crate::scrobble::normalize_track_id(&track.id).to_string())
+                .collect();
+            let plays = crate::db::play_counts(&self.yt.db, &ids)
                 .await
-            });
-
-        let mut merged = SearchResult {
-            artists: Vec::new(),
-            albums: Vec::new(),
-            tracks: Vec::new(),
-        };
-
-        // Add local results first (instant)
-        if let Ok(local) = local_result {
-            merged.artists.extend(local.artists);
-            merged.albums.extend(local.albums);
-            merged.tracks.extend(local.tracks);
+                .unwrap_or_default();
+            tracks.extend(found.tracks.into_iter().map(|track| {
+                let count = plays
+                    .get(crate::scrobble::normalize_track_id(&track.id))
+                    .copied()
+                    .unwrap_or(0);
+                (track, count)
+            }));
+            albums.extend(found.albums.into_iter().map(|album| (album, 0)));
+            artists.extend(found.artists.into_iter().map(|artist| (artist, 0)));
         }
 
-        // Add YT results if available
-        if let Ok(Ok(yt)) = yt_result {
-            merged.artists.extend(yt.artists);
-            merged.albums.extend(yt.albums);
-            merged.tracks.extend(yt.tracks);
-        }
-
-        // Deduplicate tracks by title+artist
-        merged
-            .tracks
-            .sort_by(|a, b| a.title.cmp(&b.title).then(a.artist.cmp(&b.artist)));
-        merged
-            .tracks
-            .dedup_by(|a, b| a.title == b.title && a.artist == b.artist);
-
-        // Limit total results
-        merged.tracks.truncate(limit);
-        merged.albums.truncate(limit);
-        merged.artists.truncate(limit);
-
-        Ok(merged)
+        Ok(SearchResult {
+            tracks: rank_items(
+                tracks,
+                query,
+                |track| (track.title.clone(), track.artist.clone()),
+                |track| {
+                    format!(
+                        "{}|{}",
+                        track.title.trim().to_lowercase(),
+                        track.artist.trim().to_lowercase()
+                    )
+                },
+                limit,
+            ),
+            albums: rank_items(
+                albums,
+                query,
+                |album| (album.name.clone(), album.artist.clone()),
+                |album| album.id.clone(),
+                limit,
+            ),
+            artists: rank_items(
+                artists,
+                query,
+                |artist| (artist.name.clone(), String::new()),
+                |artist| artist.id.clone(),
+                limit,
+            ),
+        })
     }
 
     pub async fn album(&self, id: &str) -> ProviderResult<Album> {
@@ -428,5 +473,287 @@ mod tests {
         assert_eq!(body.len(), 1024);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::{Duration, Instant};
+
+    fn empty_search() -> SearchResult {
+        SearchResult {
+            artists: vec![],
+            albums: vec![],
+            tracks: vec![],
+        }
+    }
+
+    /// Живой поиск без сети: теневую БД проверяем в изоляции от InnerTube.
+    struct SilentLive;
+
+    impl LiveSearch for SilentLive {
+        fn search<'a>(
+            &'a self,
+            _provider: &'a YtProvider,
+            _query: &'a str,
+            _limit: usize,
+        ) -> Pin<Box<dyn Future<Output = ProviderResult<SearchResult>> + Send + 'a>> {
+            Box::pin(async { Ok(empty_search()) })
+        }
+    }
+
+    /// Живой InnerTube, который отвечает через `delay` с одним альбомом.
+    struct SlowLive {
+        delay: Duration,
+        album: Album,
+    }
+
+    impl LiveSearch for SlowLive {
+        fn search<'a>(
+            &'a self,
+            _provider: &'a YtProvider,
+            _query: &'a str,
+            _limit: usize,
+        ) -> Pin<Box<dyn Future<Output = ProviderResult<SearchResult>> + Send + 'a>> {
+            let delay = self.delay;
+            let album = self.album.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(SearchResult {
+                    artists: vec![],
+                    albums: vec![album],
+                    tracks: vec![],
+                })
+            })
+        }
+    }
+
+    fn test_hub(db: &sqlx::SqlitePool, live: Arc<dyn LiveSearch>) -> Hub {
+        let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
+        Hub::new(db.clone(), ytm, Config::default()).with_live(live)
+    }
+
+    async fn seed_artist(db: &sqlx::SqlitePool, artist_id: &str, name: &str) {
+        sqlx::query(
+            "INSERT INTO ytm_artists (artist_id, name, created_at, synced_at)
+             VALUES (?, ?, 1, 1)",
+        )
+        .bind(artist_id)
+        .bind(name)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_album(
+        db: &sqlx::SqlitePool,
+        album_id: &str,
+        artist_id: &str,
+        artist: &str,
+        title: &str,
+        track_count: i64,
+        confirmed: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO ytm_albums
+                 (album_id, title, artist, artist_id, track_count,
+                  track_count_confirmed, created_at, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, 1, 1)",
+        )
+        .bind(album_id)
+        .bind(title)
+        .bind(artist)
+        .bind(artist_id)
+        .bind(track_count)
+        .bind(i64::from(confirmed))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// Артист из теневой БД, 30 его альбомов ещё не открывались
+    /// (`track_count = 0`, `synced_at > 0`): поиск обязан их показать.
+    #[tokio::test]
+    async fn search_finds_artist_and_unopened_albums() {
+        let db = crate::db::test_pool().await;
+        let artist_id = crate::ytm::artist_id_for("zutomayo");
+        seed_artist(&db, &artist_id, "zutomayo").await;
+        for i in 0..30 {
+            seed_album(
+                &db,
+                &format!("ytm-album-{i:02}"),
+                &artist_id,
+                "zutomayo",
+                &format!("Album {i:02}"),
+                0,
+                false,
+            )
+            .await;
+        }
+        let hub = test_hub(&db, Arc::new(SilentLive));
+
+        let result = hub.search("zutomayo", 50).await.expect("поиск");
+
+        let artist = result
+            .artists
+            .iter()
+            .find(|a| a.name == "zutomayo")
+            .expect("артист из теневой БД найден");
+        assert_eq!(
+            artist.album_count, 30,
+            "album_count считается подзапросом по ytm_albums"
+        );
+        assert_eq!(
+            result.albums.len(),
+            30,
+            "альбомы без подтверждённого track_count остаются в выдаче"
+        );
+    }
+
+    /// Синхронизация подтвердила ноль треков или название пустое — только
+    /// такие альбомы поиск прячет.
+    #[tokio::test]
+    async fn search_hides_only_confirmed_empty_albums() {
+        let db = crate::db::test_pool().await;
+        let artist_id = crate::ytm::artist_id_for("zutomayo");
+        seed_artist(&db, &artist_id, "zutomayo").await;
+        seed_album(
+            &db,
+            "ytm-album-zero",
+            &artist_id,
+            "zutomayo",
+            "Empty",
+            0,
+            true,
+        )
+        .await;
+        seed_album(
+            &db,
+            "ytm-album-blank",
+            &artist_id,
+            "zutomayo",
+            "   ",
+            0,
+            false,
+        )
+        .await;
+        seed_album(
+            &db,
+            "ytm-album-ok",
+            &artist_id,
+            "zutomayo",
+            "Zutto",
+            4,
+            false,
+        )
+        .await;
+        let hub = test_hub(&db, Arc::new(SilentLive));
+
+        let result = hub.search("zutomayo", 20).await.expect("поиск");
+
+        let names: Vec<&str> = result.albums.iter().map(|a| a.name.as_str()).collect();
+        assert!(!names.contains(&"Empty"), "подтверждённый ноль скрыт");
+        assert!(
+            !names.iter().any(|name| name.trim().is_empty()),
+            "пустое название скрыто"
+        );
+        assert!(names.contains(&"Zutto"), "живой альбом на месте: {names:?}");
+    }
+
+    /// Живой InnerTube отвечает за 5 секунд: выдача всё равно содержит
+    /// теневую БД, а поиск укладывается в бюджет ~2 с.
+    #[tokio::test]
+    async fn shadow_results_survive_slow_live_search() {
+        let db = crate::db::test_pool().await;
+        let artist_id = crate::ytm::artist_id_for("zutomayo");
+        seed_artist(&db, &artist_id, "zutomayo").await;
+        seed_album(
+            &db,
+            "ytm-album-01",
+            &artist_id,
+            "zutomayo",
+            "Zutto",
+            0,
+            false,
+        )
+        .await;
+        let live_album = Album {
+            id: "ytm-album-live".to_string(),
+            name: "Live Album".to_string(),
+            artist: "Someone".to_string(),
+            artist_id: "ytm-artist-someone".to_string(),
+            track_count: 5,
+            duration_secs: 0,
+            year: None,
+            genre: None,
+            cover_art: "ytm-album-live".to_string(),
+            created_at: 1,
+            tracks: vec![],
+        };
+        let hub = test_hub(
+            &db,
+            Arc::new(SlowLive {
+                delay: Duration::from_secs(5),
+                album: live_album,
+            }),
+        );
+
+        let started = Instant::now();
+        let result = hub.search("zutomayo", 20).await.expect("поиск");
+        let elapsed = started.elapsed();
+
+        let names: Vec<&str> = result.albums.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"Zutto"), "теневая БД в выдаче: {names:?}");
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "поиск не ждёт живой InnerTube, занял {elapsed:?}"
+        );
+    }
+
+    /// Точное совпадение названия/артиста выше частичного: популярность и
+    /// алфавит не перебивают релевантность.
+    #[tokio::test]
+    async fn exact_match_ranks_above_partial() {
+        let db = crate::db::test_pool().await;
+        for (video_id, title, artist) in [
+            ("a1", "A Zutto Song", "Someone"),
+            ("b1", "Zutto", "Zutomayo"),
+            ("c1", "Zutto (Live)", "Zutomayo"),
+        ] {
+            sqlx::query(
+                "INSERT INTO ytm_tracks
+                     (video_id, title, artist, album, duration_ms, created_at, last_used_at)
+                 VALUES (?, ?, ?, 'Album', 200000, 1, 1)",
+            )
+            .bind(video_id)
+            .bind(title)
+            .bind(artist)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        // «A Zutto Song» слушали чаще всех — релевантность важнее.
+        for _ in 0..10 {
+            sqlx::query(
+                "INSERT INTO plays (user_id, track_id, started_at, completed, scrobbled)
+                 VALUES ('alice', 'ytm-a1', 1, 1, 1)",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let hub = test_hub(&db, Arc::new(SilentLive));
+
+        let result = hub.search("zutto", 10).await.expect("поиск");
+
+        let titles: Vec<&str> = result.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Zutto", "Zutto (Live)", "A Zutto Song"],
+            "точное совпадение выше префикса и подстроки"
+        );
     }
 }

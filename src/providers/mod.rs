@@ -64,11 +64,58 @@ pub struct Artist {
     pub albums: Vec<Album>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SearchResult {
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
     pub tracks: Vec<Track>,
+}
+
+/// Насколько запись похожа на запрос: 2 — точное совпадение названия или
+/// артиста, 1 — префикс, 0 — подстрока. Регистр и лишние пробелы не важны.
+pub fn relevance(primary: &str, secondary: &str, query: &str) -> u8 {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return 0;
+    }
+    let name = primary.trim().to_lowercase();
+    let by = secondary.trim().to_lowercase();
+    let exact = |value: &str| !value.is_empty() && value == query;
+    let prefix = |value: &str| !value.is_empty() && value.starts_with(&query);
+    if exact(&name) || exact(&by) {
+        2
+    } else if prefix(&name) || prefix(&by) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Ранжирует выдачу по релевантности, затем по числу прослушиваний и
+/// убирает дубли по ключу. Сортировка стабильная: равные записи сохраняют
+/// порядок источников, без пересортировки по алфавиту.
+pub fn rank_items<T>(
+    items: Vec<(T, i64)>,
+    query: &str,
+    texts: impl Fn(&T) -> (String, String),
+    id: impl Fn(&T) -> String,
+    limit: usize,
+) -> Vec<T> {
+    let mut items = items;
+    items.sort_by_key(|(item, plays)| {
+        let (primary, secondary) = texts(item);
+        (
+            std::cmp::Reverse(relevance(&primary, &secondary, query)),
+            std::cmp::Reverse(*plays),
+        )
+    });
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .map(|(item, _)| item)
+        .filter(|item| seen.insert(id(item)))
+        .take(limit)
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -181,4 +228,4 @@ pub mod yt;
 
 pub use hub::Hub;
 pub use local::LocalProvider;
-pub use yt::YtProvider;
+pub use yt::{InnerTubeLive, LiveSearch, YtProvider};

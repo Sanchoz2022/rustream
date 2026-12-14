@@ -16,6 +16,47 @@ const YT_MAX_CONCURRENT: usize = 10;
 const CIRCUIT_THRESHOLD: u32 = 5;
 const CIRCUIT_TIMEOUT_SECS: u64 = 60;
 
+/// Бюджет живого InnerTube-поиска: теневая БД уже в ответе, ждать дольше
+/// этого нельзя — поиск должен укладываться примерно в 2 секунды.
+pub const LIVE_SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Мгновенная выдача теневой БД: записи вместе с числом прослушиваний.
+#[derive(Default)]
+pub struct RankedSearch {
+    pub tracks: Vec<(Track, i64)>,
+    pub albums: Vec<(Album, i64)>,
+    pub artists: Vec<(Artist, i64)>,
+}
+
+/// Живой поиск InnerTube, подменяемый в тестах.
+pub trait LiveSearch: Send + Sync {
+    fn search<'a>(
+        &'a self,
+        provider: &'a YtProvider,
+        query: &'a str,
+        limit: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ProviderResult<SearchResult>> + Send + 'a>,
+    >;
+}
+
+/// Публичный InnerTube: cookies профиля нужны только синхронизации,
+/// поэтому поиск обходится без них.
+pub struct InnerTubeLive;
+
+impl LiveSearch for InnerTubeLive {
+    fn search<'a>(
+        &'a self,
+        provider: &'a YtProvider,
+        query: &'a str,
+        limit: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ProviderResult<SearchResult>> + Send + 'a>,
+    > {
+        Box::pin(provider.live_search(query, limit))
+    }
+}
+
 pub struct YtProvider {
     pub db: SqlitePool,
     pub ytm: Arc<YtmState>,
@@ -142,7 +183,7 @@ impl YtProvider {
         Artist {
             id: self.make_artist_id(&artist.name),
             name: artist.name.clone(),
-            album_count: 0, // Will be filled by caller
+            album_count: artist.album_count,
             cover_art: artist.artist_id.clone(),
             artist_image_url: if artist.thumbnail.is_empty() {
                 None
@@ -151,6 +192,105 @@ impl YtProvider {
             },
             albums: vec![],
         }
+    }
+
+    fn song_to_track(&self, song: &ytm::innertube::Song) -> Track {
+        Track {
+            id: self.make_track_id(&song.video_id),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            artist_id: self.make_artist_id(&song.artist),
+            album: song.album.clone(),
+            album_id: self.make_album_id(&song.artist, &song.album),
+            duration_secs: song.duration_secs,
+            track_number: song.track,
+            year: song.year,
+            genre: song.genre.clone(),
+            cover_art: self.make_track_id(&song.video_id),
+            content_type: "audio/mp4".to_string(),
+            suffix: "m4a".to_string(),
+            size: None,
+            bitrate: None,
+            is_video: false,
+            source: "ytm".to_string(),
+            created_at: song.created_at,
+        }
+    }
+
+    /// Теневая БД: треки, альбомы и артисты без единого сетевого запроса,
+    /// вместе с числом прослушиваний для ранжирования.
+    pub async fn shadow_search(&self, query: &str, limit: usize) -> ProviderResult<RankedSearch> {
+        let hits = ytm::search_shadow_hits(&self.db, query, limit.clamp(1, 50))
+            .await
+            .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+        Ok(RankedSearch {
+            tracks: hits
+                .tracks
+                .iter()
+                .map(|(song, plays)| (self.song_to_track(song), *plays))
+                .collect(),
+            albums: hits
+                .albums
+                .iter()
+                .map(|(album, plays)| (self.ytm_album_to_album(album), *plays))
+                .collect(),
+            artists: hits
+                .artists
+                .iter()
+                .map(|(artist, plays)| (self.ytm_artist_to_artist(artist), *plays))
+                .collect(),
+        })
+    }
+
+    /// Живой публичный InnerTube: альбомы и артисты параллельно. Cookies
+    /// профиля не нужны — они служат только синхронизации лайков и
+    /// рекомендаций. Найденное запоминается в каталог в фоне: ответ не ждёт
+    /// записи в БД.
+    pub async fn live_search(&self, query: &str, limit: usize) -> ProviderResult<SearchResult> {
+        let catalog_limit = limit.clamp(1, 50);
+        let (albums, artists) = tokio::join!(
+            ytm::innertube::search_albums(&self.ytm.client, &[], query, catalog_limit),
+            ytm::innertube::search_artists(&self.ytm.client, &[], query, catalog_limit),
+        );
+        let albums = albums.unwrap_or_default();
+        let artists = artists.unwrap_or_default();
+
+        {
+            let db = self.db.clone();
+            let albums = albums.clone();
+            let artists = artists.clone();
+            tokio::spawn(async move {
+                for album in &albums {
+                    if let Err(error) = ytm::remember_search_album(&db, album).await {
+                        tracing::debug!("не удалось запомнить альбом {}: {error}", album.title);
+                    }
+                }
+                for artist in &artists {
+                    if let Err(error) = ytm::remember_search_artist(&db, artist).await {
+                        tracing::debug!("не удалось запомнить артиста {}: {error}", artist.name);
+                    }
+                }
+            });
+        }
+
+        Ok(SearchResult {
+            // Свежие живые записи с нераспознанным счётчиком (0) в ответ не
+            // идут — клиент показывает «songCount: 0»; в каталог они уже
+            // запомнены и попадут в выдачу после подтверждения.
+            albums: albums
+                .iter()
+                .filter(|album| album.track_count > 0 && !album.title.trim().is_empty())
+                .map(ytm::search_album_row)
+                .map(|album| self.ytm_album_to_album(&album))
+                .collect(),
+            artists: artists
+                .iter()
+                .filter(|artist| !artist.name.trim().is_empty())
+                .map(ytm::search_artist_row)
+                .map(|artist| self.ytm_artist_to_artist(&artist))
+                .collect(),
+            tracks: vec![],
+        })
     }
 }
 
@@ -165,94 +305,62 @@ const GROUP_ALBUM_LIMIT: usize = 200;
 impl Provider for YtProvider {
     async fn search(&self, query: &str, limit: usize) -> ProviderResult<SearchResult> {
         if !self.config.ytm_enabled {
-            return Ok(SearchResult {
-                artists: vec![],
-                albums: vec![],
-                tracks: vec![],
-            });
+            return Ok(SearchResult::default());
         }
 
-        let catalog_limit = limit.clamp(1, 50);
-        let result = self
-            .execute_with_circuit(|| async {
-                let tracks = ytm::search_shadow_songs(&self.db, query, limit)
-                    .await
-                    .map_err(|e| ProviderError::Upstream(e.to_string()))?;
+        let shadow = self.shadow_search(query, limit).await.unwrap_or_else(|e| {
+            warn!("YT shadow search failed: {}", e);
+            RankedSearch::default()
+        });
+        let live = tokio::time::timeout(
+            LIVE_SEARCH_TIMEOUT,
+            self.execute_with_circuit(|| async { self.live_search(query, limit).await }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
 
-                let mut search_tracks = Vec::new();
-                for song in tracks {
-                    let meta = self.ensure_meta(&song.video_id, "").await?;
-                    search_tracks.push(self.track_meta_to_track(&meta, false));
-                }
+        let RankedSearch {
+            tracks,
+            albums,
+            artists,
+        } = shadow;
+        let mut tracks = tracks;
+        let mut albums = albums;
+        let mut artists = artists;
+        tracks.extend(live.tracks.into_iter().map(|track| (track, 0)));
+        albums.extend(live.albums.into_iter().map(|album| (album, 0)));
+        artists.extend(live.artists.into_iter().map(|artist| (artist, 0)));
 
-                // Альбомы и артисты: сначала уже известные теневой БД, затем
-                // живой поиск InnerTube (найденное запоминаем, чтобы карточка
-                // открывалась по каноническому id).
-                let mut albums: Vec<Album> =
-                    ytm::search_shadow_albums(&self.db, query, catalog_limit)
-                        .await
-                        .map_err(|e| ProviderError::Upstream(e.to_string()))?
-                        .iter()
-                        .map(|album| self.ytm_album_to_album(album))
-                        .collect();
-                let mut artists: Vec<Artist> =
-                    ytm::search_shadow_artists(&self.db, query, catalog_limit)
-                        .await
-                        .map_err(|e| ProviderError::Upstream(e.to_string()))?
-                        .iter()
-                        .map(|artist| self.ytm_artist_to_artist(artist))
-                        .collect();
-
-                if let Ok(remote) =
-                    ytm::innertube::search_albums(&self.ytm.client, &[], query, catalog_limit).await
-                {
-                    for album in &remote {
-                        if let Ok(stored) = ytm::remember_search_album(&self.db, album).await {
-                            albums.push(self.ytm_album_to_album(&stored));
-                        }
-                    }
-                }
-                if let Ok(remote) =
-                    ytm::innertube::search_artists(&self.ytm.client, &[], query, catalog_limit)
-                        .await
-                {
-                    for artist in &remote {
-                        if let Ok(stored) = ytm::remember_search_artist(&self.db, artist).await {
-                            artists.push(self.ytm_artist_to_artist(&stored));
-                        }
-                    }
-                }
-
-                // Свежие результаты InnerTube без счётчика треков и с пустым
-                // артистом в выдачу не идут: клиент показывает «songCount: 0».
-                albums.retain(|album| {
-                    album.track_count > 0
-                        && !album.name.trim().is_empty()
-                        && !album.artist.trim().is_empty()
-                });
-                let mut seen_albums = std::collections::HashSet::new();
-                albums.retain(|album| seen_albums.insert(album.id.clone()));
-                albums.truncate(catalog_limit);
-                let mut seen_artists = std::collections::HashSet::new();
-                artists.retain(|artist| seen_artists.insert(artist.id.clone()));
-                artists.truncate(catalog_limit);
-
-                Ok(SearchResult {
-                    artists,
-                    albums,
-                    tracks: search_tracks,
-                })
-            })
-            .await;
-
-        // On error, return empty result instead of failing (graceful degradation)
-        result.or_else(|e| {
-            warn!("YT search failed: {}", e);
-            Ok(SearchResult {
-                artists: vec![],
-                albums: vec![],
-                tracks: vec![],
-            })
+        Ok(SearchResult {
+            tracks: rank_items(
+                tracks,
+                query,
+                |track| (track.title.clone(), track.artist.clone()),
+                |track| {
+                    format!(
+                        "{}|{}",
+                        track.title.trim().to_lowercase(),
+                        track.artist.trim().to_lowercase()
+                    )
+                },
+                limit,
+            ),
+            albums: rank_items(
+                albums,
+                query,
+                |album| (album.name.clone(), album.artist.clone()),
+                |album| album.id.clone(),
+                limit,
+            ),
+            artists: rank_items(
+                artists,
+                query,
+                |artist| (artist.name.clone(), String::new()),
+                |artist| artist.id.clone(),
+                limit,
+            ),
         })
     }
 
@@ -393,6 +501,7 @@ impl Provider for YtProvider {
                     thumbnail: String::new(),
                     description: String::new(),
                     created_at: 0,
+                    album_count: albums.len() as i64,
                 }
             }
         };

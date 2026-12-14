@@ -455,12 +455,12 @@ pub async fn list(
             for song in live {
                 if !songs
                     .iter()
-                    .any(|existing| existing.video_id == song.video_id)
+                    .any(|(existing, _)| existing.video_id == song.video_id)
                 {
-                    songs.push(song);
+                    songs.push((song, 0));
                 }
             }
-            songs
+            songs.into_iter().map(|(song, _)| song).collect()
         }
         Listing::Liked => {
             let Some(cookies) = cookies else {
@@ -482,9 +482,9 @@ fn like_pattern(query: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// Строки теневой БД в форме `Song`. Сначала совпадения по префиксу названия,
-/// дальше по алфавиту — порядок предсказуем и не зависит от времени запроса.
-async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<Song>> {
+/// Строки теневой БД в форме `Song` вместе с числом прослушиваний: по нему
+/// ранжируется выдача, без отдельного запроса к `plays`.
+async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<(Song, i64)>> {
     let pattern = like_pattern(query);
     let prefix = pattern.trim_start_matches('%').to_string();
     let rows: Vec<(
@@ -496,8 +496,11 @@ async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<
         String,
         Option<i64>,
         Option<i64>,
+        i64,
     )> = sqlx::query_as(
-        "SELECT video_id, title, artist, album, duration_ms, thumbnail, year, track
+        "SELECT video_id, title, artist, album, duration_ms, thumbnail, year, track,
+                (SELECT COUNT(*) FROM plays p
+                 WHERE p.track_id = 'ytm-' || ytm_tracks.video_id) AS plays
          FROM ytm_tracks
          WHERE title LIKE ? ESCAPE '\\'
             OR artist LIKE ? ESCAPE '\\'
@@ -517,19 +520,24 @@ async fn shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<
     Ok(rows
         .into_iter()
         .map(
-            |(video_id, title, artist, album, duration_ms, thumbnail, year, track)| Song {
-                video_id,
-                title,
-                artist,
-                album,
-                duration_secs: duration_ms / 1000,
-                thumbnail,
-                artist_id: String::new(),
-                album_id: String::new(),
-                year,
-                track,
-                genre: None,
-                created_at: chrono::Utc::now().timestamp(),
+            |(video_id, title, artist, album, duration_ms, thumbnail, year, track, plays)| {
+                (
+                    Song {
+                        video_id,
+                        title,
+                        artist,
+                        album,
+                        duration_secs: duration_ms / 1000,
+                        thumbnail,
+                        artist_id: String::new(),
+                        album_id: String::new(),
+                        year,
+                        track,
+                        genre: None,
+                        created_at: chrono::Utc::now().timestamp(),
+                    },
+                    plays,
+                )
             },
         )
         .collect())
@@ -579,16 +587,68 @@ pub async fn search_shadow(
 
 /// Returns raw Song structs for internal use (providers, etc.).
 pub async fn search_shadow_songs(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<Song>> {
-    shadow_songs(db, query, limit).await
+    Ok(shadow_songs(db, query, limit)
+        .await?
+        .into_iter()
+        .map(|(song, _)| song)
+        .collect())
 }
 
-/// Альбомы каталога по запросу: только обогащённые строки, чтобы в поиске
-/// не появлялись альбомы с `songCount: 0` и пустым названием.
-pub async fn search_shadow_albums(
-    db: &SqlitePool,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<YtmAlbum>> {
+/// Мгновенная выдача теневой БД: треки, альбомы и артисты с числом
+/// прослушиваний. Поиск отдаёт её, не дожидаясь живого InnerTube.
+pub struct ShadowHits {
+    pub tracks: Vec<(Song, i64)>,
+    pub albums: Vec<(YtmAlbum, i64)>,
+    pub artists: Vec<(YtmArtist, i64)>,
+}
+
+pub async fn search_shadow_hits(db: &SqlitePool, query: &str, limit: usize) -> Result<ShadowHits> {
+    let (tracks, albums, artists) = tokio::join!(
+        shadow_songs(db, query, limit),
+        shadow_albums(db, query, limit),
+        shadow_artists(db, query, limit),
+    );
+    Ok(ShadowHits {
+        tracks: tracks?,
+        albums: albums?,
+        artists: artists?,
+    })
+}
+
+/// Строка каталога из результата поиска InnerTube: отдаётся сразу, не
+/// дожидаясь фоновой записи в БД.
+pub fn search_album_row(album: &innertube::Album) -> YtmAlbum {
+    YtmAlbum {
+        id: album_id_for(&album.artist, &album.title),
+        browse_id: album.browse_id.clone(),
+        album: album.title.clone(),
+        artist: album.artist.clone(),
+        artist_id: artist_id_for(&album.artist),
+        year: album.year,
+        genre: None,
+        track_count: album.track_count,
+        duration_ms: 0,
+        created_at: chrono::Utc::now().timestamp(),
+    }
+}
+
+pub fn search_artist_row(artist: &innertube::Artist) -> YtmArtist {
+    YtmArtist {
+        artist_id: artist_id_for(&artist.name),
+        browse_id: artist.browse_id.clone(),
+        name: artist.name.clone(),
+        thumbnail: artist.thumbnail.clone(),
+        description: artist.description.clone(),
+        created_at: chrono::Utc::now().timestamp(),
+        album_count: 0,
+    }
+}
+
+/// Альбомы каталога по запросу вместе с числом прослушиваний для
+/// ранжирования. Прячутся только альбомы с подтверждённым нулём треков
+/// (`track_count_confirmed`) и пустым названием: `track_count = 0` у
+/// неоткрытого альбома — не повод выкидывать его из выдачи.
+async fn shadow_albums(db: &SqlitePool, query: &str, limit: usize) -> Result<Vec<(YtmAlbum, i64)>> {
     let pattern = format!("%{}%", query.trim());
     type Row = (
         String,
@@ -601,14 +661,19 @@ pub async fn search_shadow_albums(
         i64,
         i64,
         i64,
+        i64,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT album_id, browse_id, title, artist, artist_id, year, genre,
-                track_count, duration_ms, created_at
-         FROM ytm_albums
-         WHERE track_count > 0 AND trim(title) != '' AND trim(artist) != ''
-           AND (title LIKE ?1 OR artist LIKE ?1)
-         ORDER BY track_count DESC, title COLLATE NOCASE
+        "SELECT a.album_id, a.browse_id, a.title, a.artist, a.artist_id, a.year, a.genre,
+                a.track_count, a.duration_ms, a.created_at,
+                (SELECT COUNT(*) FROM plays p JOIN ytm_tracks t
+                   ON p.track_id = 'ytm-' || t.video_id
+                 WHERE t.album = a.title AND t.artist = a.artist) AS plays
+         FROM ytm_albums a
+         WHERE trim(a.title) != ''
+           AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)
+           AND (a.title LIKE ?1 OR a.artist LIKE ?1)
+         ORDER BY a.track_count DESC, a.title COLLATE NOCASE
          LIMIT ?2",
     )
     .bind(&pattern)
@@ -618,36 +683,61 @@ pub async fn search_shadow_albums(
     Ok(rows
         .into_iter()
         .map(
-            |(album_id, browse_id, title, artist, owner, year, genre, count, duration, created)| {
-                YtmAlbum {
-                    id: album_id,
-                    browse_id,
-                    album: title,
-                    artist,
-                    artist_id: owner,
-                    year,
-                    genre,
-                    track_count: count,
-                    duration_ms: duration,
-                    created_at: created,
-                }
+            |(
+                album_id,
+                browse_id,
+                title,
+                artist,
+                owner,
+                year,
+                genre,
+                count,
+                duration,
+                created,
+                plays,
+            )| {
+                (
+                    YtmAlbum {
+                        id: album_id,
+                        browse_id,
+                        album: title,
+                        artist,
+                        artist_id: owner,
+                        year,
+                        genre,
+                        track_count: count,
+                        duration_ms: duration,
+                        created_at: created,
+                    },
+                    plays,
+                )
             },
         )
         .collect())
 }
 
-/// Артисты каталога по запросу (id канонический, `ytm-artist-<hash>`).
-pub async fn search_shadow_artists(
+/// Артисты каталога по запросу вместе с числом прослушиваний. `album_count`
+/// считается подзапросом по `ytm_albums`: счётчик всегда соответствует
+/// видимой выдаче, даже если альбомы ещё не открывались.
+async fn shadow_artists(
     db: &SqlitePool,
     query: &str,
     limit: usize,
-) -> Result<Vec<YtmArtist>> {
+) -> Result<Vec<(YtmArtist, i64)>> {
     let pattern = format!("%{}%", query.trim());
-    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT artist_id, browse_id, name, thumbnail, description, created_at
-         FROM ytm_artists
-         WHERE trim(name) != '' AND name LIKE ?1
-         ORDER BY name COLLATE NOCASE
+    let rows: Vec<(String, String, String, String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
+                ar.created_at,
+                (SELECT COUNT(*) FROM ytm_albums a
+                 WHERE a.artist_id = ar.artist_id
+                   AND trim(a.title) != ''
+                   AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)) AS album_count,
+                (SELECT COUNT(*) FROM plays p JOIN ytm_tracks t
+                   ON p.track_id = 'ytm-' || t.video_id
+                 WHERE t.artist = ar.name) AS plays
+         FROM ytm_artists ar
+         WHERE trim(ar.name) != '' AND ar.name LIKE ?1
+         ORDER BY ar.name COLLATE NOCASE
          LIMIT ?2",
     )
     .bind(&pattern)
@@ -657,15 +747,46 @@ pub async fn search_shadow_artists(
     Ok(rows
         .into_iter()
         .map(
-            |(artist_id, browse_id, name, thumbnail, description, created_at)| YtmArtist {
+            |(
                 artist_id,
                 browse_id,
                 name,
                 thumbnail,
                 description,
                 created_at,
+                album_count,
+                plays,
+            )| {
+                (
+                    YtmArtist {
+                        artist_id,
+                        browse_id,
+                        name,
+                        thumbnail,
+                        description,
+                        created_at,
+                        album_count,
+                    },
+                    plays,
+                )
             },
         )
+        .collect())
+}
+
+/// Артисты каталога по запросу (id канонический, `ytm-artist-<hash>`).
+/// Поиск-хаб берёт артистов вместе с прослушиваниями через
+/// `search_shadow_hits`, но функция нужна тестам.
+#[allow(dead_code)]
+pub async fn search_shadow_artists(
+    db: &SqlitePool,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<YtmArtist>> {
+    Ok(shadow_artists(db, query, limit)
+        .await?
+        .into_iter()
+        .map(|(artist, _)| artist)
         .collect())
 }
 
@@ -692,12 +813,15 @@ pub async fn remember_search_album(db: &SqlitePool, album: &innertube::Album) ->
     sqlx::query(
         "INSERT INTO ytm_albums
              (album_id, browse_id, title, artist, artist_id, year, track_count,
-              thumbnail, created_at, synced_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              track_count_confirmed, thumbnail, created_at, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (album_id) DO UPDATE SET
              browse_id = CASE WHEN excluded.browse_id != '' THEN excluded.browse_id ELSE ytm_albums.browse_id END,
              year = COALESCE(excluded.year, ytm_albums.year),
              track_count = CASE WHEN excluded.track_count > 0 THEN excluded.track_count ELSE ytm_albums.track_count END,
+             track_count_confirmed = CASE
+                 WHEN excluded.track_count > 0 THEN 1
+                 ELSE ytm_albums.track_count_confirmed END,
              thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_albums.thumbnail END",
     )
     .bind(&id)
@@ -707,6 +831,7 @@ pub async fn remember_search_album(db: &SqlitePool, album: &innertube::Album) ->
     .bind(&artist_id)
     .bind(album.year)
     .bind(album.track_count)
+    .bind(i64::from(album.track_count > 0))
     .bind(&album.thumbnail)
     .bind(now)
     .bind(now)
@@ -752,6 +877,14 @@ pub async fn remember_search_artist(
     .bind(now)
     .execute(db)
     .await?;
+    let album_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ytm_albums a
+         WHERE a.artist_id = ? AND trim(a.title) != ''
+           AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0)",
+    )
+    .bind(&artist_id)
+    .fetch_one(db)
+    .await?;
     Ok(YtmArtist {
         artist_id,
         browse_id: artist.browse_id.clone(),
@@ -759,6 +892,7 @@ pub async fn remember_search_artist(
         thumbnail: artist.thumbnail.clone(),
         description: artist.description.clone(),
         created_at: now,
+        album_count,
     })
 }
 
@@ -1833,7 +1967,9 @@ pub async fn albums(db: &SqlitePool) -> Result<Vec<YtmAlbum>> {
         i64,
     )> = sqlx::query_as(
         "SELECT album_id, browse_id, title, artist, artist_id, year, genre, track_count, duration_ms, created_at
-         FROM ytm_albums",
+         FROM ytm_albums
+         WHERE trim(title) != ''
+           AND NOT (track_count_confirmed = 1 AND track_count = 0)",
     )
     .fetch_all(db)
     .await?;
@@ -2000,10 +2136,15 @@ fn normalize_key(value: &str) -> String {
 /// корень «YouTube Music», под которым лежат все альбомы.
 #[allow(dead_code)]
 pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
-    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT artist_id, browse_id, name, thumbnail, description, created_at
-         FROM ytm_artists
-         ORDER BY name COLLATE NOCASE",
+    let rows: Vec<(String, String, String, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
+                ar.created_at,
+                (SELECT COUNT(*) FROM ytm_albums a
+                 WHERE a.artist_id = ar.artist_id
+                   AND trim(a.title) != ''
+                   AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0))
+         FROM ytm_artists ar
+         ORDER BY ar.name COLLATE NOCASE",
     )
     .fetch_all(db)
     .await?;
@@ -2011,13 +2152,16 @@ pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
     let mut artists: Vec<YtmArtist> = rows
         .into_iter()
         .map(
-            |(artist_id, browse_id, name, thumbnail, description, created)| YtmArtist {
-                artist_id,
-                browse_id,
-                name,
-                thumbnail,
-                description,
-                created_at: created,
+            |(artist_id, browse_id, name, thumbnail, description, created, album_count)| {
+                YtmArtist {
+                    artist_id,
+                    browse_id,
+                    name,
+                    thumbnail,
+                    description,
+                    created_at: created,
+                    album_count,
+                }
             },
         )
         .collect();
@@ -2031,6 +2175,7 @@ pub async fn artists(db: &SqlitePool) -> Result<Vec<YtmArtist>> {
             thumbnail: String::new(),
             description: String::new(),
             created_at: chrono::Utc::now().timestamp(),
+            album_count: 0,
         },
     );
 
@@ -2047,6 +2192,8 @@ pub struct YtmArtist {
     pub thumbnail: String,
     pub description: String,
     pub created_at: i64,
+    /// Число альбомов артиста в каталоге: подзапрос по `ytm_albums`.
+    pub album_count: i64,
 }
 
 /// Обложка виртуального альбома — обложка любого его трека.
@@ -2305,7 +2452,9 @@ pub async fn albums_by_artist(db: &SqlitePool, artist_id: &str) -> Result<Vec<Yt
         "SELECT album_id, browse_id, title, artist, artist_id, year, genre,
                 track_count, duration_ms, created_at
          FROM ytm_albums
-         WHERE artist_id = ? OR (artist != '' AND artist COLLATE NOCASE = ?)",
+         WHERE (artist_id = ? OR (artist != '' AND artist COLLATE NOCASE = ?))
+           AND trim(title) != ''
+           AND NOT (track_count_confirmed = 1 AND track_count = 0)",
     )
     .bind(artist_id)
     .bind(&name)
@@ -2568,13 +2717,15 @@ async fn store_album(db: &SqlitePool, album: &YtmAlbum, remote: &sidecar::Album)
     sqlx::query(
         "INSERT INTO ytm_albums
              (album_id, browse_id, title, artist, artist_id, year, genre, track_count,
-              duration_ms, thumbnail, created_at, synced_at, enriched_at, meta_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              track_count_confirmed, duration_ms, thumbnail, created_at, synced_at,
+              enriched_at, meta_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (album_id) DO UPDATE SET
              browse_id = CASE WHEN excluded.browse_id != '' THEN excluded.browse_id ELSE ytm_albums.browse_id END,
              year = COALESCE(excluded.year, ytm_albums.year),
              genre = COALESCE(excluded.genre, ytm_albums.genre),
              track_count = CASE WHEN excluded.track_count > 0 THEN excluded.track_count ELSE ytm_albums.track_count END,
+             track_count_confirmed = 1,
              duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE ytm_albums.duration_ms END,
              thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE ytm_albums.thumbnail END,
              enriched_at = CASE
@@ -2758,9 +2909,14 @@ pub async fn run_meta_reindex(db: SqlitePool, state: Arc<YtmState>) {
 
 /// Артист каталога по Subsonic-id (`ytm-artist-…`).
 pub async fn artist_by_id(db: &SqlitePool, artist_id: &str) -> Option<YtmArtist> {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
-        "SELECT artist_id, browse_id, name, thumbnail, description, created_at
-         FROM ytm_artists WHERE artist_id = ?",
+    let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>(
+        "SELECT ar.artist_id, ar.browse_id, ar.name, ar.thumbnail, ar.description,
+                ar.created_at,
+                (SELECT COUNT(*) FROM ytm_albums a
+                 WHERE a.artist_id = ar.artist_id
+                   AND trim(a.title) != ''
+                   AND NOT (a.track_count_confirmed = 1 AND a.track_count = 0))
+         FROM ytm_artists ar WHERE ar.artist_id = ?",
     )
     .bind(artist_id)
     .fetch_optional(db)
@@ -2773,6 +2929,7 @@ pub async fn artist_by_id(db: &SqlitePool, artist_id: &str) -> Option<YtmArtist>
         thumbnail: row.3,
         description: row.4,
         created_at: row.5,
+        album_count: row.6,
     })
 }
 

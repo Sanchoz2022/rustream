@@ -25,6 +25,31 @@ pub async fn test_pool() -> SqlitePool {
     pool
 }
 
+/// Число прослушиваний по каждому id одним запросом: ранжированию поиска
+/// не нужен запрос на каждый трек.
+pub async fn play_counts(
+    db: &SqlitePool,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, i64>> {
+    let mut counts = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(counts);
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT track_id, COUNT(*) FROM plays
+         WHERE track_id IN ({placeholders}) GROUP BY track_id"
+    );
+    let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+    for id in ids {
+        query = query.bind(id);
+    }
+    for (id, count) in query.fetch_all(db).await? {
+        counts.insert(id, count);
+    }
+    Ok(counts)
+}
+
 pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     migrate_ytm_to_shared_meta(pool).await?;
 
@@ -226,6 +251,9 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             artist_id TEXT NOT NULL DEFAULT '',
             year INTEGER,
             track_count INTEGER NOT NULL DEFAULT 0,
+            -- 1 — список треков альбома действительно загружен, и track_count
+            -- окончательный (0 тогда означает пустой альбом).
+            track_count_confirmed INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0,
             thumbnail TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
@@ -411,6 +439,11 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         ("ytm_albums", "meta_version", "INTEGER NOT NULL DEFAULT 0"),
         (
             "ytm_albums",
+            "track_count_confirmed",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "ytm_albums",
             "enrich_retry_at",
             "INTEGER NOT NULL DEFAULT 0",
         ),
@@ -423,6 +456,15 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             sqlx::query(&sql).execute(pool).await?;
         }
     }
+
+    // Идемпотентный бэкфилл: у альбомов с известным числом треков список
+    // треков уже читали, так что 0 у них означает пустой альбом.
+    sqlx::query(
+        "UPDATE ytm_albums SET track_count_confirmed = 1
+         WHERE track_count > 0 AND track_count_confirmed = 0",
+    )
+    .execute(pool)
+    .await?;
 
     // Old `stars` table had a primary key of (item_id, item_type), which
     // cannot represent one favourite per user. Rebuild it if necessary.
