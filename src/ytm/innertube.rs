@@ -26,6 +26,7 @@ const MAX_LIKED_PAGES: usize = 40;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
+    pub credits: Vec<(String, String)>,
     pub video_id: String,
     pub title: String,
     pub artist: String,
@@ -46,6 +47,7 @@ pub struct Song {
 /// Альбом YouTube Music: страница `MPREb_…` с названием, артистом и годом.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Album {
+    pub release_type: String,
     pub browse_id: String,
     pub title: String,
     pub artist: String,
@@ -564,6 +566,7 @@ fn parse_song_meta(data: &Value, video_id: &str) -> Result<Song> {
         .unwrap_or_default();
 
     Ok(Song {
+        credits: vec![],
         video_id: id.to_string(),
         title,
         artist: details
@@ -629,6 +632,7 @@ fn parse_radio_item(item: &Value) -> Option<Song> {
     // Byline радио: «Исполнитель • Альбом • Год», и у каждого сегмента есть
     // ссылка на страницу, поэтому берём настоящие id, а не только текст.
     let mut artists: Vec<String> = Vec::new();
+    let mut credits = vec![];
     let mut album = String::new();
     let mut artist_id = String::new();
     let mut album_id = String::new();
@@ -646,6 +650,7 @@ fn parse_radio_item(item: &Value) -> Option<Song> {
         match page_type(run) {
             Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
                 artists.push(text.to_string());
+                credits.push((text.to_string(), browse_id(run).unwrap_or_default()));
                 if artist_id.is_empty() {
                     artist_id = browse_id(run).unwrap_or_default();
                 }
@@ -693,6 +698,7 @@ fn parse_radio_item(item: &Value) -> Option<Song> {
         };
         let parts: Vec<&str> = byline.split('•').map(|s| s.trim()).collect();
         artists.clear();
+        credits.clear();
         album.clear();
         artist_id.clear();
         album_id.clear();
@@ -730,6 +736,7 @@ fn parse_radio_item(item: &Value) -> Option<Song> {
         .unwrap_or_default();
 
     Some(Song {
+        credits,
         video_id,
         title,
         artist: if artists.is_empty() {
@@ -786,6 +793,7 @@ fn parse_item(item: &Value) -> Option<Song> {
     details.extend(column_runs(2));
 
     let mut artists: Vec<String> = Vec::new();
+    let mut credits = vec![];
     let mut album = String::new();
     let mut artist_id = String::new();
     let mut album_id = String::new();
@@ -796,6 +804,7 @@ fn parse_item(item: &Value) -> Option<Song> {
         match page_type(run) {
             Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
                 artists.push(text.to_string());
+                credits.push((text.to_string(), browse_id(run).unwrap_or_default()));
                 if artist_id.is_empty() {
                     artist_id = browse_id(run).unwrap_or_default();
                 }
@@ -847,6 +856,7 @@ fn parse_item(item: &Value) -> Option<Song> {
         .unwrap_or_default();
 
     Some(Song {
+        credits,
         video_id,
         title,
         artist: if artists.is_empty() {
@@ -990,6 +1000,7 @@ fn parse_album_items(data: &Value, limit: usize) -> Vec<Album> {
             .filter(|text| !text.is_empty())
             .unwrap_or_default();
 
+        let mut release_type = String::new();
         let mut artist = String::new();
         let mut artist_id = String::new();
         let mut year: Option<i64> = None;
@@ -1005,7 +1016,11 @@ fn parse_album_items(data: &Value, limit: usize) -> Vec<Album> {
             {
                 for run in runs {
                     let text = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                    if text.is_empty() || text == "•" || text == "Альбом" {
+                    if let Some(kind) = super::catalog::release_hint(text) {
+                        release_type = kind.to_owned();
+                        continue;
+                    }
+                    if text.is_empty() || text == "•" {
                         continue;
                     }
                     match page_type(run) {
@@ -1036,6 +1051,7 @@ fn parse_album_items(data: &Value, limit: usize) -> Vec<Album> {
 
         if !title.is_empty() {
             albums.push(Album {
+                release_type,
                 browse_id: browse_id_str.to_string(),
                 title,
                 artist,
@@ -1178,6 +1194,12 @@ fn parse_album_page(data: &Value, album_browse_id: &str) -> Result<(Album, Vec<S
     }
 
     let album = Album {
+        release_type: header
+            .get("subtitle")
+            .map(runs_text)
+            .and_then(|s| s.split('•').find_map(super::catalog::release_hint))
+            .unwrap_or_default()
+            .to_owned(),
         browse_id: album_browse_id.to_string(),
         title,
         artist,
@@ -1233,6 +1255,7 @@ fn parse_album_track(
         .unwrap_or_default();
 
     Some(Song {
+        credits: vec![],
         video_id,
         title,
         artist: artist.to_string(),
@@ -1324,6 +1347,7 @@ fn parse_artist_page(data: &Value, browse_id: &str) -> Result<(Artist, Vec<Album
 
                         if !album_title.is_empty() {
                             albums.push(Album {
+                                release_type: String::new(),
                                 browse_id: album_browse_id.to_string(),
                                 title: album_title.to_string(),
                                 artist: name.clone(),
@@ -1470,6 +1494,7 @@ mod tests {
         let songs = parse_songs(&data, 10);
         // `created_at` is the parse time, so take it from the result.
         let mut expected = Song {
+            credits: vec![("Radiohead".into(), "UCradiohead".into())],
             video_id: "abc".into(),
             title: "Creep".into(),
             artist: "Radiohead".into(),
@@ -1691,6 +1716,7 @@ mod tests {
         assert_eq!(
             albums,
             vec![Album {
+                release_type: "album".into(),
                 browse_id: "MPREb_okcomputer".into(),
                 title: "OK Computer".into(),
                 artist: "Radiohead".into(),
@@ -1801,6 +1827,7 @@ mod tests {
         assert_eq!(
             albums,
             vec![Album {
+                release_type: String::new(),
                 browse_id: "MPREb_kida".into(),
                 title: "KID A".into(),
                 artist: "Radiohead".into(),

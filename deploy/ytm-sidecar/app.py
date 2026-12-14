@@ -346,6 +346,7 @@ def normalize_album(data, browse_id):
         "year": year,
         "genre": genre,
         "genreUnavailable": genre_unavailable,
+        "albumType": data.get("type") or "",
         "artists": artists,
         "trackCount": data.get("trackCount") or len(tracks),
         "durationSeconds": duration_seconds,

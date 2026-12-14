@@ -48,6 +48,8 @@ pub struct Track {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
+    #[serde(default, alias = "type")]
+    pub album_type: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -81,7 +83,7 @@ pub struct AlbumRef {
     pub title: String,
     #[serde(default)]
     pub year: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "type")]
     pub album_type: String,
     #[serde(default)]
     pub thumbnail: String,

@@ -19,6 +19,10 @@ pub struct Config {
     pub lastfm_api_secret: Option<String>,
     #[serde(default = "default_true")]
     pub ytm_enabled: bool,
+    #[serde(default)]
+    pub ytm_visibility: Visibility,
+    #[serde(default = "artist_exceptions")]
+    pub ytm_artist_exceptions: Vec<String>,
     #[serde(default = "default_ytdlp_path")]
     pub ytdlp_path: String,
     #[serde(default = "default_ytm_cache_dir")]
@@ -103,6 +107,22 @@ pub struct LiveShares {
     pub explore: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Interacted,
+    All,
+}
+pub fn artist_exceptions() -> Vec<String> {
+    [
+        "Tyler, The Creator",
+        "Earth, Wind & Fire",
+        "Crosby, Stills & Nash",
+    ]
+    .map(String::from)
+    .to_vec()
+}
 fn default_ytm_sync_secs() -> u64 {
     900
 }
@@ -155,6 +175,8 @@ impl Default for Config {
             lastfm_api_key: None,
             lastfm_api_secret: None,
             ytm_enabled: true,
+            ytm_visibility: Visibility::default(),
+            ytm_artist_exceptions: artist_exceptions(),
             ytdlp_path: default_ytdlp_path(),
             ytm_cache_dir: default_ytm_cache_dir(),
             ytm_cache_max_mb: default_ytm_cache_max_mb(),

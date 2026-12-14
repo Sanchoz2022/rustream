@@ -332,6 +332,7 @@ mod tests {
         .await
         .unwrap();
 
+        crate::ytm::catalog::migrate(&db).await.unwrap();
         let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
         let hub = Hub::new(db.clone(), ytm, Config::default());
 
@@ -371,6 +372,7 @@ mod tests {
             .await
             .unwrap();
         }
+        crate::ytm::catalog::migrate(&db).await.unwrap();
         let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
         let hub = Hub::new(db, ytm, Config::default());
 
@@ -410,6 +412,7 @@ mod tests {
             .await
             .unwrap();
         }
+        crate::ytm::catalog::migrate(&db).await.unwrap();
         let ytm = Arc::new(crate::ytm::YtmState::new(None, None).unwrap());
         let hub = Hub::new(db, ytm, Config::default());
 
@@ -417,12 +420,12 @@ mod tests {
         assert_eq!(group.album_count, 520);
         assert_eq!(group.albums.len(), 200);
         let size = serde_json::to_vec(&group.albums).unwrap().len();
-        assert!(size < 500 * 1024, "ответ группы {size} байт");
+        assert!(size < 200 * 1024, "ответ группы {size} байт");
 
-        // Старый корневой id усечён до 500 альбомов, а не отдаёт весь каталог.
+        // Старый корневой id усечён до 200 альбомов, а не отдаёт весь каталог.
         let root = hub.artist("ytm").await.unwrap();
-        assert_eq!(root.album_count, 520);
-        assert_eq!(root.albums.len(), 500);
+        assert_eq!(root.album_count, 200);
+        assert_eq!(root.albums.len(), 200);
     }
 
     /// Subsonic-клиенты перематывают через Range: заголовки должны дойти

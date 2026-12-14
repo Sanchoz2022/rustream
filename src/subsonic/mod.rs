@@ -438,6 +438,8 @@ fn album_json(
         "artistId": artist_id,
         "coverArt": id,
         "songCount": song_count,
+        "releaseTypes":[crate::ytm::catalog::release("",song_count)],
+        "source":if id.starts_with(crate::ytm::ALBUM_PREFIX){"ytm"}else{"local"},
         "duration": duration,
         "created": chrono::DateTime::from_timestamp(created, 0)
             .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
@@ -501,7 +503,7 @@ pub(crate) fn song_json(
 /// приходят из теневой БД.
 fn ytm_song_json(meta: &crate::ytm::TrackMeta, starred: bool) -> Value {
     let id = format!("{}{}", crate::ytm::ID_PREFIX, meta.video_id);
-    let album_id = crate::ytm::album_id_for(&meta.artist, &meta.album);
+    let album_id = &meta.album_id;
     json!({
         "id": id,
         "parent": album_id,
@@ -510,7 +512,7 @@ fn ytm_song_json(meta: &crate::ytm::TrackMeta, starred: bool) -> Value {
         "album": meta.album,
         "albumId": album_id,
         "artist": meta.artist,
-        "artistId": crate::ytm::ARTIST_ID,
+        "artistId": meta.artist_id,
         "coverArt": id,
         "track": Value::Null,
         "year": Value::Null,
@@ -589,7 +591,8 @@ async fn open_subsonic_extensions(Query(_params): Query<HashMap<String, String>>
 
 async fn load_index(
     db: &sqlx::SqlitePool,
-    ytm_album_count: i64,
+    config: &crate::config::Config,
+    user: &str,
 ) -> Result<Vec<Value>, Json<Value>> {
     let rows: Vec<(String, String, i64)> = match sqlx::query_as(
         "SELECT artist_id, name, album_count FROM artists ORDER BY name COLLATE NOCASE",
@@ -604,9 +607,41 @@ async fn load_index(
         }
     };
 
+    let mut covers = HashMap::new();
     let mut groups: std::collections::BTreeMap<String, Vec<Value>> =
         std::collections::BTreeMap::new();
 
+    let mut combined: HashMap<_, _> = rows
+        .into_iter()
+        .map(|r| (crate::ytm::normalize_key(&r.1), r))
+        .collect();
+    if config.ytm_enabled {
+        let remote:Vec<(String,String,i64,bool)>=sqlx::query_as("WITH hits(id) AS (
+          SELECT item_id FROM stars WHERE user_id=?1 UNION SELECT track_id FROM plays WHERE user_id=?1
+          UNION SELECT item_id FROM ytm_opened WHERE user_id=?1 UNION SELECT 'ytm-'||video_id FROM ytm_liked WHERE user_id=?1
+        ), touched(id) AS (
+          SELECT id FROM hits UNION SELECT t.catalog_id FROM hits h JOIN ytm_tracks t
+          ON t.video_id=CASE WHEN h.id LIKE 'ytm-%' THEN substr(h.id,5) WHEN h.id LIKE 'yt:%' THEN substr(h.id,4) END
+        )
+        SELECT r.artist_id,r.name,count(a.album_id),r.artist_id IN hits OR coalesce(max(a.album_id IN touched),0)
+        FROM ytm_artists r LEFT JOIN ytm_albums a ON a.artist_id=r.artist_id AND a.track_count>0
+        WHERE trim(r.name) NOT IN ('','YouTube Music') AND r.artist_id!='ytm' AND r.artist_id NOT LIKE 'ytm-group-%'
+        GROUP BY r.artist_id ORDER BY count(a.album_id) DESC,r.artist_id")
+        .bind(user).fetch_all(db).await.map_err(|e|{tracing::error!("index: {e}");fail(0,"Database error")})?;
+        for (id, name, count, visible) in remote {
+            let key = crate::ytm::normalize_key(&name);
+            if let Some(row) = combined.get_mut(&key) {
+                if !row.0.starts_with(crate::ytm::ARTIST_PREFIX) {
+                    covers.entry(row.0.clone()).or_insert(id);
+                }
+                row.2 += count;
+            } else if visible || config.ytm_visibility == crate::config::Visibility::All {
+                combined.insert(key, (id, name, count));
+            }
+        }
+    }
+    let mut rows: Vec<_> = combined.into_values().collect();
+    rows.sort_by_cached_key(|a| crate::ytm::normalize_key(&a.1));
     for (id, name, album_count) in rows {
         let first = name
             .chars()
@@ -620,24 +655,11 @@ async fn load_index(
         } else {
             "#".to_string()
         };
-        groups
-            .entry(group)
-            .or_default()
-            .push(artist_json(&id, &name, album_count));
-    }
-
-    // Виртуальный артист «YouTube Music» и его группы букв: под каждым —
-    // только альбомы этой группы, иначе getArtist отдаёт весь каталог.
-    if ytm_album_count > 0 {
-        let index = groups.entry("Y".to_string()).or_default();
-        index.push(artist_json(
-            crate::ytm::ARTIST_ID,
-            crate::ytm::ARTIST_NAME,
-            ytm_album_count,
-        ));
-        for group in crate::ytm::LETTER_GROUPS {
-            index.push(artist_json(group.id, &group.name(), 0));
+        let mut entry = artist_json(&id, &name, album_count);
+        if let Some(cover) = covers.get(&id) {
+            entry["coverArt"] = json!(cover);
         }
+        groups.entry(group).or_default().push(entry);
     }
 
     Ok(groups
@@ -646,31 +668,48 @@ async fn load_index(
         .collect())
 }
 
-/// Сколько виртуальных альбомов YouTube Music накопилось в теневой БД.
-async fn ytm_album_count(db: &sqlx::SqlitePool) -> i64 {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM (
-             SELECT artist, CASE WHEN album = '' THEN 'x' ELSE album END AS a
-             FROM ytm_tracks GROUP BY artist, a
-         )",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap_or(0)
+async fn opened(db: &sqlx::SqlitePool, user: &str, id: &str) {
+    if id.starts_with(crate::ytm::ALBUM_PREFIX) || id.starts_with(crate::ytm::ARTIST_PREFIX) {
+        if let Err(e) = sqlx::query("INSERT OR REPLACE INTO ytm_opened VALUES(?,?,unixepoch())")
+            .bind(user)
+            .bind(id)
+            .execute(db)
+            .await
+        {
+            tracing::warn!("catalog interaction: {e}");
+        }
+    }
+}
+async fn releases(db: &sqlx::SqlitePool, albums: &mut [Value]) {
+    let ids: Vec<_> = albums
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .filter(|id| id.starts_with(crate::ytm::ALBUM_PREFIX))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let hints:Vec<(String,String)>=sqlx::query_as("SELECT album_id,release_type FROM ytm_albums WHERE album_id IN (SELECT value FROM json_each(?)) AND release_type!=''")
+        .bind(json!(ids).to_string()).fetch_all(db).await.unwrap_or_default();
+    let hints: HashMap<_, _> = hints.into_iter().collect();
+    for a in albums {
+        if let Some(hint) = a["id"].as_str().and_then(|id| hints.get(id)) {
+            a["releaseTypes"] = json!([crate::ytm::catalog::release(
+                hint,
+                a["songCount"].as_i64().unwrap_or_default()
+            )]);
+        }
+    }
 }
 
 async fn get_indexes(
+    Extension(user): Extension<AuthUser>,
     State(state): State<Arc<RwLock<AppState>>>,
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
     let config = state.read().await.config.clone();
-    let ytm_count = if config.ytm_enabled {
-        ytm_album_count(&db).await
-    } else {
-        0
-    };
-    match load_index(&db, ytm_count).await {
+    match load_index(&db, &config, &user.user_id).await {
         Ok(index) => ok(json!({
             "indexes": { "ignoredArticles": "", "index": index }
         })),
@@ -679,17 +718,13 @@ async fn get_indexes(
 }
 
 async fn get_artists(
+    Extension(user): Extension<AuthUser>,
     State(state): State<Arc<RwLock<AppState>>>,
     Query(_params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let db = pool(&state).await;
     let config = state.read().await.config.clone();
-    let ytm_count = if config.ytm_enabled {
-        ytm_album_count(&db).await
-    } else {
-        0
-    };
-    match load_index(&db, ytm_count).await {
+    match load_index(&db, &config, &user.user_id).await {
         Ok(index) => ok(json!({
             "artists": { "ignoredArticles": "", "index": index }
         })),
@@ -698,6 +733,7 @@ async fn get_artists(
 }
 
 async fn get_artist(
+    Extension(user): Extension<AuthUser>,
     State(state): State<Arc<RwLock<AppState>>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
@@ -710,14 +746,55 @@ async fn get_artist(
         s.hub.clone()
     };
 
-    let artist = hub.artist(&id).await;
+    let artist = if id == crate::ytm::ARTIST_ID {
+        hub.yt().recent_catalog(&user.user_id).await
+    } else {
+        hub.artist(&id).await
+    };
 
-    let artist = match artist {
+    let mut artist = match artist {
         Ok(a) => a,
         Err(e) => return fail(70, &e.to_string()),
     };
 
-    let albums: Vec<Value> = artist
+    let db = &hub.local().db;
+    opened(db, &user.user_id, &artist.id).await;
+    if hub.yt().config.ytm_enabled
+        && artist.id != crate::ytm::ARTIST_ID
+        && !artist.id.starts_with(crate::ytm::GROUP_PREFIX)
+    {
+        let key = crate::ytm::normalize_key(&artist.name);
+        if artist.id.starts_with(crate::ytm::ARTIST_PREFIX) {
+            let locals: Vec<(String, String)> =
+                sqlx::query_as("SELECT artist_id,name FROM artists")
+                    .fetch_all(db)
+                    .await
+                    .unwrap_or_default();
+            if let Some((local, _)) = locals
+                .into_iter()
+                .find(|r| crate::ytm::normalize_key(&r.1) == key)
+            {
+                if let Ok(other) = hub.artist(&local).await {
+                    artist.albums.extend(other.albums);
+                }
+            }
+        } else {
+            let ids: Vec<String> =
+                sqlx::query_scalar("SELECT artist_id FROM ytm_artists WHERE name_key=?")
+                    .bind(key)
+                    .fetch_all(db)
+                    .await
+                    .unwrap_or_default();
+            for id in ids {
+                if let Ok(other) = hub.artist(&id).await {
+                    artist.albums.extend(other.albums);
+                    artist.cover_art = other.cover_art;
+                    artist.artist_image_url = other.artist_image_url;
+                }
+            }
+        }
+    }
+    let mut albums: Vec<Value> = artist
         .albums
         .into_iter()
         .map(|a| {
@@ -734,6 +811,15 @@ async fn get_artist(
         })
         .collect();
 
+    releases(db, &mut albums).await;
+    if artist.id != crate::ytm::ARTIST_ID {
+        albums.sort_by_key(|a| match a["releaseTypes"][0].as_str() {
+            Some("album") => 0,
+            Some("ep") => 1,
+            _ => 2,
+        });
+    }
+    artist.album_count = albums.len() as i64;
     ok(json!({
         "artist": {
             "id": artist.id,
@@ -1014,6 +1100,14 @@ async fn get_album(
         Err(e) => return fail(70, &e.to_string()),
     };
 
+    let db = &hub.local().db;
+    opened(db, &user.user_id, &album.id).await;
+    let hint: String = sqlx::query_scalar("SELECT release_type FROM ytm_albums WHERE album_id=?")
+        .bind(&album.id)
+        .fetch_optional(db)
+        .await
+        .unwrap_or_default()
+        .unwrap_or_default();
     let star_map = {
         let db = hub.local().db.clone();
         starred_ids(&db, &user.user_id, "track").await
@@ -1053,6 +1147,8 @@ async fn get_album(
             "artistId": album.artist_id,
             "coverArt": album.cover_art,
             "songCount": album.track_count,
+            "releaseTypes":[crate::ytm::catalog::release(&hint,album.track_count)],
+            "source":if album.id.starts_with(crate::ytm::ALBUM_PREFIX){"ytm"}else{"local"},
             "duration": album.duration_secs,
             "year": album.year,
             "created": chrono::DateTime::from_timestamp(album.created_at, 0)
@@ -1262,7 +1358,7 @@ async fn get_music_directory(
                 None => return fail(70, "Directory not found"),
             },
         };
-        let tracks = crate::ytm::album_tracks(&db, &user.user_id, &album.artist, &album.album)
+        let tracks = crate::ytm::album_tracks(&db, &user.user_id, &album)
             .await
             .unwrap_or_default();
         return ok(json!({
@@ -1541,10 +1637,10 @@ async fn get_album_list(
                             album.id,
                             album.album,
                             album.artist,
-                            crate::ytm::ARTIST_ID.to_string(),
+                            album.artist_id,
                             album.track_count,
                             album.duration_ms,
-                            None,
+                            album.year,
                             album.created_at,
                         )
                     })
@@ -1565,6 +1661,7 @@ async fn get_album_list(
         }
     }
 
+    releases(&db, &mut albums).await;
     if uri.path().contains("getAlbumList2") {
         ok(json!({ "albumList2": { "album": albums } }))
     } else {
@@ -1852,14 +1949,18 @@ async fn search3_new(
         starred_ids(&db, &user.user_id, "track").await
     };
 
+    let mut seen = HashSet::new();
     let artists: Vec<Value> = search_result
         .artists
         .into_iter()
+        .filter(|a| {
+            a.name != crate::ytm::ARTIST_NAME && seen.insert(crate::ytm::normalize_key(&a.name))
+        })
         .take(artist_count)
         .map(|a| artist_json(&a.id, &a.name, a.album_count))
         .collect();
 
-    let albums: Vec<Value> = search_result
+    let mut albums: Vec<Value> = search_result
         .albums
         .into_iter()
         .take(album_count)
@@ -1877,6 +1978,7 @@ async fn search3_new(
         })
         .collect();
 
+    releases(&hub.local().db, &mut albums).await;
     let tracks: Vec<Value> = search_result
         .tracks
         .into_iter()
@@ -1965,6 +2067,15 @@ async fn get_cover_art(
             let state = state.read().await;
             (state.db.clone(), state.ytm.clone(), state.config.clone())
         };
+        if let Some(a) = crate::ytm::artist_by_id(&db, &id).await {
+            if !a.thumbnail.is_empty() {
+                let response =
+                    crate::ytm::serve_cover_url(&ytm, &config, &a.thumbnail, requested_size).await;
+                if response.status().is_success() {
+                    return response;
+                }
+            }
+        }
         let albums = if id == crate::ytm::ARTIST_ID {
             crate::ytm::albums(&db).await.unwrap_or_default()
         } else {
@@ -3078,9 +3189,22 @@ async fn set_star(
             if let Err(e) = hub.like(id, user_id, star).await {
                 tracing::warn!("Failed to like/unlike track {}: {}", id, e);
             }
-        } else if star {
-            // For albums/artists, just update local stars table
+        } else {
             let db = hub.local().db.clone();
+            let canonical = crate::ytm::canonical_id(id).unwrap_or_else(|| id.clone());
+            let id = if item_type == "album" {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT album_id FROM ytm_album_aliases WHERE old_id=?",
+                )
+                .bind(&canonical)
+                .fetch_optional(&db)
+                .await
+                .unwrap_or_default()
+                .unwrap_or(canonical)
+            } else {
+                canonical
+            };
+            let id = &id;
             if star {
                 sqlx::query(
                     "DELETE FROM dislikes WHERE user_id = ? AND item_id = ? AND item_type = ?",
@@ -3546,6 +3670,7 @@ async fn get_starred(
         }
     }
 
+    releases(&db, &mut albums).await;
     ok(json!({
         "starred2": { "artist": [], "album": albums, "song": songs },
         "starred": { "artist": [], "album": albums, "song": songs }
@@ -4279,26 +4404,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_artists_lists_ytm_letter_groups() {
+    async fn index_is_personal_and_has_no_virtual_artists() {
         let (state, db) = test_app().await;
         seed_shadow_catalog(&db).await;
+        let config = crate::config::Config::default();
+        assert!(load_index(&db, &config, "u1").await.unwrap().is_empty());
+        opened(&db, "u1", &crate::ytm::artist_id_for("PSY")).await;
+        let body = get_artists(Extension(test_user()), State(state), Query(HashMap::new())).await;
+        let index = &body.0["subsonic-response"]["artists"]["index"];
+        assert_eq!(index.as_array().unwrap().len(), 1);
+        assert_eq!(index[0]["artist"][0]["name"], "PSY");
+        assert!(load_index(&db, &config, "u2").await.unwrap().is_empty());
+    }
 
-        let body = get_artists(State(state), Query(HashMap::new())).await;
-        let index = body.0["subsonic-response"]["artists"]["index"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|index| index["name"] == "Y")
-            .expect("индекс YouTube Music");
-        let artists = index["artist"].as_array().unwrap();
-        assert!(artists.iter().any(|a| a["id"] == "ytm"));
-        assert_eq!(
-            artists
-                .iter()
-                .filter(|a| a["id"].as_str().unwrap().starts_with("ytm-group-"))
-                .count(),
-            crate::ytm::LETTER_GROUPS.len()
-        );
+    #[tokio::test]
+    async fn local_and_ytm_share_a_sorted_discography() {
+        let (state, db) = test_app().await;
+        sqlx::raw_sql("INSERT INTO artists VALUES('bau','Б.А.У.',1,1);
+          INSERT INTO albums(album_id,artist_id,title,track_count,created_at) VALUES('local','bau','Local',7,1);
+          INSERT INTO ytm_albums(album_id,artist,title,track_count,created_at,synced_at,release_type) VALUES
+          ('ytm-album-one','б.а.у.','Single',1,1,1,''),
+          ('ytm-album-two','б.а.у.','Short',1,1,1,'EP')").execute(&db).await.unwrap();
+        crate::ytm::catalog::migrate(&db).await.unwrap();
+        let body = get_indexes(
+            Extension(test_user()),
+            State(state.clone()),
+            Query(HashMap::new()),
+        )
+        .await;
+        let entries = &body.0["subsonic-response"]["indexes"]["index"][0]["artist"];
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["albumCount"], 3);
+        let body = get_artist(
+            Extension(test_user()),
+            State(state),
+            Query(HashMap::from([("id".into(), "bau".into())])),
+        )
+        .await;
+        let albums = &body.0["subsonic-response"]["artist"]["album"];
+        for (i, kind) in ["album", "ep", "single"].iter().enumerate() {
+            assert_eq!(albums[i]["releaseTypes"][0], *kind);
+        }
+        assert_eq!(albums[0]["source"], "local");
+        assert_eq!(albums[2]["source"], "ytm");
+        assert!(body.0.to_string().len() < 200 * 1024);
     }
 
     #[tokio::test]
